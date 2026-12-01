@@ -1,0 +1,19 @@
+# 编译输出目录
+/target/
+
+# Cargo 依赖锁文件说明：
+# - 如果是二进制应用（Binary），建议将 Cargo.lock 纳入版本控制以确保构建一致性。
+# - 如果是库（Library），通常建议忽略 Cargo.lock。
+Cargo.lock
+
+# Rust 编译器临时备份文件
+*.rs.bk
+
+# IDE 及编辑器配置
+.vscode/
+.idea/
+*.iml
+
+# 操作系统生成的文件
+.DS_Store
+Thumbs.db

@@ -1,0 +1,24 @@
+[package]
+name = "mpv-launcher-entry"
+version = "0.1.0"
+edition = "2021"
+description = "MPV C plugin (Rust): report playback progress to Unity LauncherEntry via DBus; multi-instance state shared over UDS with leader election/succession."
+
+[lib]
+name = "mpv_launcher_entry"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "le-mock"
+path = "src/bin/le_mock.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fs2 = "0.4"
+zbus = { version = "4", default-features = false, features = ["blocking", "async-io"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

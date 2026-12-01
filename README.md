@@ -1,0 +1,98 @@
+# mpv-launcher-entry
+
+MPV C 插件（Rust 实现）：把播放进度上报给桌面 launcher（Unity LauncherEntry 协议，
+兼容 GNOME Dash-to-Dock、Plank 等监听 `com.canonical.Unity.LauncherEntry.Update`
+信号的 dock）。支持多 mpv 实例状态共享与自动 leader 选举。
+
+## 特性
+
+- **LauncherEntry 上报**：向 Session Bus 广播 `com.canonical.Unity.LauncherEntry.Update`
+  信号，属性含 `progress` / `progress-visible` / `count` / `count-visible`。
+- **多实例协同**：各 mpv 实例通过 UDS（`$XDG_RUNTIME_DIR/mpv-le/`）共享状态，
+  只有 LEADER 聚合并发信号；`XDG_RUNTIME_DIR` 不可用时回退 `/tmp/mpv-le-<uid>/`
+  （0700，按 UID 隔离）。
+- **LEADER 制度**（判序键 `(启动时间, pid)` 升序 —— 谁先来谁主持）：
+  - **禅让**：leader 干净退出（mpv quit）时，先写交接快照、unlink socket、
+    再把完整成员表单发给资历最老的存活继任者；继任立即接管，进度上报零中断。
+  - **再选举**：leader 崩溃（如 `kill -9`）后，follower 在心跳超时（≤4s）内
+    通过 flock 串行化的候选流程重新选举，租约 + 唯一 socket 双重防脑裂。
+- **聚合规则**：
+  - 有实例在播放 → 进度取「最近开始播放」的实例，`count` = 播放中的实例数；
+  - 全部暂停 → 只要有合法 progress（pos + duration）`progress-visible` 保持 true，
+    `count-visible` = false；
+  - 全部空闲 → 隐藏进度。
+- **按 desktop 分组**：成员可各自声明不同的 desktop 文件名，分组独立上报。
+
+## 安装
+
+```bash
+mkdir -p ~/.config/mpv/scripts
+cp launcher_entry.so ~/.config/mpv/scripts/
+```
+
+重启 mpv 即生效。验证信号（需要 Session Bus）：
+
+```bash
+dbus-monitor "type='signal',interface='com.canonical.Unity.LauncherEntry.Update'"
+```
+
+## 配置（script-opts）
+
+在 `script-opts` 目录创建 `launcher_entry.conf`（本目录附带样例）：
+
+```ini
+# ~/.config/mpv/script-opts/launcher_entry.conf
+desktop=mpv.desktop
+```
+
+| 键 | 默认值 | 说明 |
+|----|--------|------|
+| `desktop` | `mpv.desktop` | 上报目标的 desktop 文件名（launcher 需已固定该应用图标） |
+
+也可用命令行覆盖（优先级更高，与 mpv 惯例一致）：
+
+```bash
+mpv --script-opts=launcher_entry-desktop=celluloid.desktop video.mkv
+```
+
+## 运行时布局
+
+```
+$XDG_RUNTIME_DIR/mpv-le/          # 回退：/tmp/mpv-le-<uid>/（0700）
+├── hub.sock        # LEADER 持有的唯一 socket（hub–spoke 拓扑）
+└── registry.lock   # flock 串行化：租约 / 候选 / 禅让快照
+```
+
+## 从源码构建
+
+```bash
+cargo build --release
+cp target/release/libmpv_launcher_entry.so ~/.config/mpv/scripts/launcher_entry.so
+```
+
+依赖：仅 Rust 稳定工具链（zbus 为纯 Rust 实现，无需 libdbus）。
+mpv client.h 绑定为手写子集，构建期无需安装 mpv。
+
+## 无 mpv 环境联调
+
+`le-mock` 模拟 mpv 实例（进度每秒 +1，stdin `q` 模拟退出、`p` 切换暂停）：
+
+```bash
+bash tests/itest.sh all   # 覆盖禅让（handoff）与 kill -9 再选举（kill9）两种场景
+```
+
+## 安全边界（UNSAFE / SAFE 隔离）
+
+- `src/ffi/`：唯一允许 `unsafe` 的模块（手写 client.h 绑定、事件泵、
+  `mpv_open_cplugin` 入口）；`mpv_handle*` 永不离开该模块。
+- `src/core/`：模块级 `#[forbid(unsafe_code)]` 强制 100% safe Rust
+  （状态机、IPC、选举、聚合、DBus）。
+- 两个世界只通过 `std::sync::mpsc` 传递 owned 数据。
+- 插件线程全部 `catch_unwind`，panic 不会击穿到 mpv。
+
+## 故障排查
+
+- 设置 `LE_DEBUG=1` 环境变量查看插件调试日志（stderr）。
+- 桌面上看不到进度：确认 launcher 支持 LauncherEntry 协议且对应应用图标已固定；
+  确认 `desktop=` 与实际 desktop 文件名一致。
+- 多实例只有一个上报：这是设计行为（仅 LEADER 发信号）。

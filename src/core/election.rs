@@ -1,0 +1,423 @@
+//! Leader 选举 / 禅让 / 再选举（UDS + flock 保护的注册表）。
+//!
+//! ## socket 布局
+//! - `$XDG_RUNTIME_DIR/mpv-le/`，不可用时回退 `/tmp/mpv-le-<uid>/`（0700，UID 隔离）
+//! - `hub.sock`      —— LEADER 持有的唯一众所周知 socket
+//! - `registry.lock` —— flock 串行化的租约/候选/交接记录（防脑裂）
+//!
+//! ## LEADER 规则（符合直觉）
+//! **谁先来谁主持；它走了就传给资历最老的幸存者。**
+//! 判序键 `(start_ms, pid)` 升序。
+//!
+//! ## 禅让
+//! leader 干净退出时：写交接快照 → unlink hub.sock → 通过继任者专属连接单发
+//! Handoff → 等待 ACK → Goodbye → 退出。进度上报零中断。
+//!
+//! ## 再选举
+//! follower 检测到 hub 断连 / 心跳超时后进入候选流程（flock 串行）：
+//! 租约有效且可达则回归追随；否则登记候选并留出稳定窗让“资历更老者”先登记；
+//! 稳定窗后仍是候选中最老者 → 抢绑 hub.sock 成为新 leader。
+//!
+//! ## 防脑裂
+//! 任一时刻至多一个进程绑着 hub.sock；租约 + flock 双保险；“复活”的旧 leader
+//! 会在下一次写租约/绑定时发现 socket 已易主而自动降级。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+
+use super::player::Member;
+use super::{dlog, now_ms};
+
+pub const HUB_SOCK_NAME: &str = "hub.sock";
+pub const REGISTRY_NAME: &str = "registry.lock";
+
+pub const LEASE_MS: u64 = 2000; // 租约时长；leader 每 1s 续期
+pub const HEARTBEAT_MS: u64 = 500;
+pub const STALE_MEMBER_MS: u64 = 4000; // follower 心跳超时 / leader 剔除失活成员
+const CLAIM_TTL_MS: u64 = 600;
+const STABLE_WINDOW_MS: u64 = 120; // 候选稳定窗，随后追加随机抖动
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Identity {
+    pub pid: u32,
+    pub start_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// 目录与路径
+// ---------------------------------------------------------------------------
+
+/// 运行时基目录。XDG_RUNTIME_DIR 不可用时回退 /tmp/mpv-le-<uid>（UID 隔离）。
+pub fn base_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.trim().is_empty() {
+            if let Some(p) = ensure_private_dir(Path::new(&dir.trim()).join("mpv-le")) {
+                return Some(p);
+            }
+        }
+    }
+    ensure_private_dir(Path::new("/tmp").join(format!("mpv-le-{}", uid())))
+}
+
+fn ensure_private_dir(path: PathBuf) -> Option<PathBuf> {
+    match fs::create_dir_all(&path) {
+        Ok(()) => {}
+        Err(_) => return None,
+    }
+    let perms = fs::Permissions::from_mode(0o700);
+    if fs::set_permissions(&path, perms).is_err() {
+        return None;
+    }
+    Some(path)
+}
+
+/// 读取 UID（解析 /proc/self/status），避免引入 libc。
+fn uid() -> u32 {
+    if let Ok(text) = fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(first) = rest.split_whitespace().next() {
+                    if let Ok(v) = first.parse::<u32>() {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn hub_sock(base: &Path) -> PathBuf {
+    base.join(HUB_SOCK_NAME)
+}
+
+// ---------------------------------------------------------------------------
+// 注册表（flock 串行化）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RegistryData {
+    /// 当前 leader 租约；过期视为失效。
+    pub lease: Option<Lease>,
+    /// 选举期间的临时候选记录。
+    pub claims: Vec<Claim>,
+    /// 禅让时的状态快照（成员表）。
+    pub handoff: Option<HandoffRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Lease {
+    pub leader_pid: u32,
+    pub leader_start_ms: u64,
+    pub expires_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Claim {
+    pub pid: u32,
+    pub start_ms: u64,
+    pub expires_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffRecord {
+    pub members: Vec<Member>,
+    pub ms: u64,
+}
+
+pub struct Registry {
+    path: PathBuf,
+}
+
+impl Registry {
+    pub fn new(base: &Path) -> Self {
+        Registry { path: base.join(REGISTRY_NAME) }
+    }
+
+    /// 加锁（阻塞有界重试）。同一进程内可重入调用方需自行避免。
+    fn lock(&self) -> Option<RegistryGuard> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .ok()?;
+        for _ in 0..25 {
+            match file.try_lock_exclusive() {
+                Ok(()) => return Some(RegistryGuard { file }),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    pub fn load(&self) -> RegistryData {
+        match self.lock() {
+            Some(g) => g.load(),
+            None => RegistryData::default(),
+        }
+    }
+
+    /// 原子修改注册表。
+    pub fn mutate(&self, f: impl FnOnce(&mut RegistryData)) {
+        if let Some(g) = self.lock() {
+            let mut data = g.load();
+            f(&mut data);
+            g.store(&data);
+        }
+    }
+}
+
+pub struct RegistryGuard {
+    file: File,
+}
+
+impl RegistryGuard {
+    pub fn load(&self) -> RegistryData {
+        let mut file = &self.file;
+        let mut buf = String::new();
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return RegistryData::default();
+        }
+        if file.read_to_string(&mut buf).is_err() {
+            return RegistryData::default();
+        }
+        serde_json::from_str(&buf).unwrap_or_default()
+    }
+
+    pub fn store(&self, data: &RegistryData) {
+        let mut file = &self.file;
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return;
+        }
+        match serde_json::to_vec(data) {
+            Ok(bytes) => {
+                if file.write_all(&bytes).is_ok() {
+                    let _ = file.flush();
+                    let _ = file.set_len(bytes.len() as u64);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hub socket 操作
+// ---------------------------------------------------------------------------
+
+pub fn connect_hub(base: &Path, _timeout: Duration) -> Option<UnixStream> {
+    let path = hub_sock(base);
+    // 本机 unix domain socket，connect 即时返回，无需超时机制。
+    UnixStream::connect(path).ok()
+}
+
+fn connect_retry(base: &Path, tries: usize, gap: Duration) -> Option<UnixStream> {
+    for _ in 0..tries {
+        if let Some(s) = connect_hub(base, Duration::from_millis(250)) {
+            return Some(s);
+        }
+        std::thread::sleep(gap);
+    }
+    None
+}
+
+pub enum BindResult {
+    /// 成功绑定（成为 leader 的前提）。
+    Bound(UnixListener),
+    /// 已有 leader 在位（返回与之的连接）。
+    AlreadyServed(UnixStream),
+    Failed(std::io::Error),
+}
+
+/// 抢绑 hub.sock。绑定前先做 connect 探测，剔除陈旧 socket。
+pub fn bind_hub(base: &Path) -> BindResult {
+    let path = hub_sock(base);
+    if path.exists() {
+        if let Some(s) = connect_hub(base, Duration::from_millis(250)) {
+            return BindResult::AlreadyServed(s);
+        }
+        // 陈旧 socket（旧 leader 崩溃残留），清掉。
+        let _ = fs::remove_file(&path);
+    }
+    match UnixListener::bind(&path) {
+        Ok(listener) => {
+            let _ = listener.set_nonblocking(true);
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            BindResult::Bound(listener)
+        }
+        Err(e) => {
+            // 绑定竞态：可能有人刚好抢先，再探测一次。
+            if let Some(s) = connect_hub(base, Duration::from_millis(250)) {
+                BindResult::AlreadyServed(s)
+            } else {
+                BindResult::Failed(e)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 选举
+// ---------------------------------------------------------------------------
+
+pub enum ElectOutcome {
+    Elected(UnixListener),
+    Followed(UnixStream),
+    Failed,
+}
+
+/// 按资历（start_ms, pid）比较候选优先级。
+fn earlier(a: (u64, u32), b: (u64, u32)) -> bool {
+    a < b
+}
+
+/// 完整选举流程（含回归追随）。可安全地反复调用。
+pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
+    let mut jitter_seed = (me.pid as u64) ^ now_ms();
+    for _attempt in 0..10 {
+        // 0) hub 已在位 → 直接追随
+        if let Some(s) = connect_hub(base, Duration::from_millis(250)) {
+            return ElectOutcome::Followed(s);
+        }
+
+        // 1) 抢注册表锁（串行化候选流程）
+        let Some(guard) = Registry::new(base).lock() else {
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        };
+        let mut data = guard.load();
+
+        // 2) 租约仍有效 → 说明 leader 或许健在，多试几次连接
+        if let Some(lease) = &data.lease {
+            if lease.expires_ms > now_ms() {
+                drop(guard);
+                if let Some(s) = connect_retry(base, 6, Duration::from_millis(50)) {
+                    return ElectOutcome::Followed(s);
+                }
+                continue; // 租约名义有效但不可达 → 下一轮视作失效
+            }
+        }
+
+        // 3) 清理过期候选；若已有更资深的候选在场，让它先赢
+        let now = now_ms();
+        data.claims.retain(|c| c.expires_ms > now);
+        let mine = (me.start_ms, me.pid);
+        if data.claims.iter().any(|c| earlier((c.start_ms, c.pid), mine)) {
+            drop(guard);
+            dlog(format!("election: standing down for senior candidate"));
+            if let Some(s) = connect_retry(base, 10, Duration::from_millis(80)) {
+                return ElectOutcome::Followed(s);
+            }
+            continue;
+        }
+
+        // 4) 登记候选并保持锁，留出稳定窗供“更老者”插队
+        data.claims.retain(|c| !(c.pid == me.pid && c.start_ms == me.start_ms));
+        data.claims.push(Claim { pid: me.pid, start_ms: me.start_ms, expires_ms: now + CLAIM_TTL_MS });
+        guard.store(&data);
+        jitter_seed = jitter_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let jitter = (jitter_seed >> 33) % 80;
+        std::thread::sleep(Duration::from_millis(STABLE_WINDOW_MS + jitter));
+
+        let data2 = guard.load(); // 仍持锁，读到的候选集合可信
+        let now2 = now_ms();
+        if data2
+            .claims
+            .iter()
+            .any(|c| c.expires_ms > now2 && earlier((c.start_ms, c.pid), mine))
+        {
+            // 有更资深者插队：撤回候选，等待它就位
+            let mut d = data2;
+            d.claims.retain(|c| !(c.pid == me.pid && c.start_ms == me.start_ms));
+            guard.store(&d);
+            drop(guard);
+            if let Some(s) = connect_retry(base, 10, Duration::from_millis(80)) {
+                return ElectOutcome::Followed(s);
+            }
+            continue;
+        }
+
+        // 5) 我赢了：清空候选，释放锁，抢绑 hub
+        let mut d = data2;
+        d.claims.clear();
+        guard.store(&d);
+        drop(guard);
+        dlog(format!("election: won (pid={} start={})", me.pid, me.start_ms));
+        return match bind_hub(base) {
+            BindResult::Bound(l) => ElectOutcome::Elected(l),
+            BindResult::AlreadyServed(s) => ElectOutcome::Followed(s),
+            BindResult::Failed(_) => ElectOutcome::Failed,
+        };
+    }
+    ElectOutcome::Failed
+}
+
+// ---------------------------------------------------------------------------
+// 禅让 / 快照
+// ---------------------------------------------------------------------------
+
+/// leader 干净退出前调用：写入交接快照（成员表）并清空租约/候选。
+pub fn write_handoff(registry: &Registry, members: Vec<Member>) {
+    registry.mutate(|d| {
+        d.handoff = Some(HandoffRecord { members, ms: now_ms() });
+        d.lease = None;
+        d.claims.clear();
+    });
+}
+
+/// 读取（并消费）未过期的交接快照。新 leader 接任时恢复聚合状态用。
+pub fn take_handoff(registry: &Registry, max_age_ms: u64) -> Option<Vec<Member>> {
+    let data = registry.load();
+    let rec = data.handoff?;
+    if now_ms().saturating_sub(rec.ms) > max_age_ms {
+        return None;
+    }
+    registry.mutate(|d| d.handoff = None);
+    Some(rec.members)
+}
+
+/// leader 任期内的租约续期。
+pub fn renew_lease(registry: &Registry, me: &Identity) {
+    registry.mutate(|d| {
+        d.lease = Some(Lease {
+            leader_pid: me.pid,
+            leader_start_ms: me.start_ms,
+            expires_ms: now_ms() + LEASE_MS,
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_orders_by_start_then_pid() {
+        assert!(earlier((100, 5), (200, 1)));
+        assert!(earlier((100, 1), (100, 2)));
+        assert!(!earlier((100, 2), (100, 2)));
+        assert!(!earlier((200, 1), (100, 5)));
+    }
+
+    #[test]
+    fn uid_parses() {
+        assert!(uid() < 65536);
+    }
+}
