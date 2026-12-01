@@ -89,7 +89,6 @@ unsafe fn read_property(
             PlayerEvent::Duration(Some(unsafe { *(prop.data as *const f64) }))
         }
         ("duration", _) => PlayerEvent::Duration(None),
-        // MPV_FORMAT_FLAG 的 data 是指向 C int（0/1）的指针
         ("pause", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
             let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
             PlayerEvent::Paused(Some(v != 0))
@@ -99,11 +98,14 @@ unsafe fn read_property(
             let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
             PlayerEvent::Idle(v != 0)
         }
+        // seeking 的 data 为 null 表示"属性暂不可用"（seek 进行中会周期性出现），
+        // 不能据此伪造 Seeking(false)，否则 seeking 状态抖动、primary 会切走。
+        // 直接忽略该事件，保持上一次 seeking 状态。
         ("seeking", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
             let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
             PlayerEvent::Seeking(v != 0)
         }
-        ("seeking", _) => PlayerEvent::Seeking(false),
+        ("seeking", _) => return None,
         _ => return None,
     };
     Some((name, ev))

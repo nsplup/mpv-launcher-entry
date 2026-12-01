@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aggregate::{aggregate_all, Aggregator, LauncherUpdate};
+use aggregate::{group_by_desktop, Aggregator, LauncherUpdate};
 use dbus::Notifier;
 use election::{base_dir, take_handoff, write_handoff, ElectOutcome, Identity, Registry};
 use ipc::{FramedConn, Wire};
@@ -101,6 +101,12 @@ impl EmitGate {
             Some((prev, ts)) => {
                 if prev == u {
                     return false; // 无任何变化
+                }
+                // primary 实例切换是语义跳变：立即下发，不受节流约束。
+                // 否则 launcher 会继续显示旧实例的进度长达 MIN_EMIT_INTERVAL
+                // —— 这正是多实例下 SEEK 时"进度回落到其他实例"的直接原因。
+                if prev.primary_pid != u.primary_pid {
+                    return true;
                 }
                 if Instant::now().duration_since(*ts) < MIN_EMIT_INTERVAL {
                     return false; // 距上次发送太近
@@ -343,17 +349,19 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         }
         role = taken;
 
-        // 3) 仅 LEADER 聚合并上报（EmitGate 单层去重/限速；SEEK 间隙兜底）
+        // 3) 仅 LEADER 聚合并上报（粘性 primary + EmitGate 单层去重/限速；
+        //    primary 切换绕过节流立即发送）
         if let Role::Leader(ls) = &mut role {
-            let updates = aggregate_all(&ls.members);
-            for (desktop, raw) in updates {
-                let u = ls.aggregator.apply_fallback(&desktop, raw);
-                if emit_gate.propose(&desktop, &u) {
-                    if notifier.emit(&desktop, u.clone()) {
-                        emit_gate.confirm(&desktop, u.clone());
+            let LeaderState { aggregator, members, .. } = ls;
+            let groups = group_by_desktop(members.as_slice());
+            for (desktop, group) in &groups {
+                let u = aggregator.apply(desktop, group);
+                if emit_gate.propose(desktop, &u) {
+                    if notifier.emit(desktop, u.clone()) {
+                        emit_gate.confirm(desktop, u.clone());
                         dlog(format!(
-                            "emit {} progress={:.3} visible={}",
-                            desktop, u.progress, u.progress_visible
+                            "emit {} progress={:.3} visible={} primary={}",
+                            desktop, u.progress, u.progress_visible, u.primary_pid
                         ));
                     }
                     // 发送失败不 confirm，下一轮自动重试
@@ -377,14 +385,20 @@ fn apply_event(
     ev: PlayerEvent,
 ) -> bool {
     match ev {
-        PlayerEvent::Position(p) => {
-            if state.pos != p {
-                state.pos = p;
-                true
-            } else {
-                false
+        PlayerEvent::Position(p) => match p {
+            Some(v) => {
+                if state.pos != Some(v) {
+                    state.pos = Some(v);
+                    true
+                } else {
+                    false
+                }
             }
-        }
+            // SEEK 期间 time-pos 会短暂不可用（data 为空）。保留上次有效值，
+            // 避免多实例聚合时该实例的 ratio 瞬间消失、进度回落到其他实例。
+            // 真正的失效（idle / 停止）由 Idle 事件负责清除 pos。
+            None => false,
+        },
         PlayerEvent::Duration(d) => {
             let changed = state.duration != d;
             state.duration = d;
@@ -415,8 +429,11 @@ fn apply_event(
         PlayerEvent::Seeking(s) => {
             let was = state.seeking.unwrap_or(false);
             state.seeking = Some(s);
-            if was && !s {
-                *last_action = now_ms(); // SEEK 完成 → 视为用户操作
+            if was != s {
+                // SEEK 开始与完成都视为用户操作：刷新 last_action，
+                // 配合 aggregate 的 seeking 优先判据，确保 primary 在 SEEK
+                // 全程稳定在本实例上。
+                *last_action = now_ms();
             }
             was != s
         }
@@ -680,5 +697,56 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(200.0)));
         assert!(action > t0);
+    }
+
+    #[test]
+    fn position_none_keeps_last_known_value() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Position(Some(42.0)));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Position(None));
+        // SEEK 间隙不得清空 pos，否则多实例聚合会回落到其他实例
+        assert_eq!(st.pos, Some(42.0));
+    }
+
+    #[test]
+    fn seek_start_refreshes_last_action() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(false));
+        let t0 = action;
+        std::thread::sleep(Duration::from_millis(5));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
+        // SEEK 一开始就刷新 last_action（原来只在完成时刷新）
+        assert!(action > t0);
+    }
+
+    #[test]
+    fn idle_still_clears_position() {
+        // 回归：保留 pos 不等于永不清理——idle 时仍必须清空
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Position(Some(42.0)));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Idle(true));
+        assert_eq!(st.pos, None);
+    }
+    #[test]
+    fn emit_gate_bypasses_throttle_on_primary_switch() {
+        let mut g = EmitGate::new();
+        let a = LauncherUpdate { progress: 0.5, progress_visible: true, has_playing: true, primary_pid: 1 };
+        assert!(g.propose("d", &a));
+        g.confirm("d", a.clone());
+
+        // 立即切换到 primary=2：必须绕过 500ms 节流，立即发送
+        let b = LauncherUpdate { progress: 0.3, progress_visible: true, has_playing: true, primary_pid: 2 };
+        assert!(g.propose("d", &b), "primary 切换应绕过节流");
+
+        // 同 primary 的微变仍受节流
+        g.confirm("d", b.clone());
+        let b2 = LauncherUpdate { progress: 0.31, progress_visible: true, has_playing: true, primary_pid: 2 };
+        assert!(!g.propose("d", &b2), "同 primary 的微变应被节流");
     }
 }
