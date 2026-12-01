@@ -10,7 +10,7 @@
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -38,10 +38,13 @@ fn main() {
 
     let (tx, rx) = mpsc::channel::<PlayerEvent>();
     let paused = Arc::new(AtomicBool::new(start_paused));
+    let pos = Arc::new(Mutex::new(0.0f64));
 
-    // stdin 监听：EOF 或 "q" → Shutdown（与 mpv 退出等价）；"p" → 暂停切换
+    // stdin 监听：EOF 或 "q" → Shutdown（与 mpv 退出等价）；"p" → 暂停切换；
+    // "s" → 模拟 SEEK（位置 +30s，先 Seeking(true)，短暂间隙后 Seeking(false)）
     let tx_in = tx.clone();
     let paused_in = Arc::clone(&paused);
+    let pos_in = Arc::clone(&pos);
     thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
@@ -57,6 +60,19 @@ fn main() {
                         paused_in.store(now, Ordering::SeqCst);
                         let _ = tx_in.send(PlayerEvent::Paused(Some(now)));
                     }
+                    if l == "s" {
+                        let _ = tx_in.send(PlayerEvent::Seeking(true));
+                        {
+                            let mut t = pos_in.lock().unwrap();
+                            *t += 30.0;
+                        }
+                        // 模拟 SEEK 间隙：位置短暂不可用
+                        let _ = tx_in.send(PlayerEvent::Position(None));
+                        thread::sleep(Duration::from_millis(400));
+                        let t = *pos_in.lock().unwrap();
+                        let _ = tx_in.send(PlayerEvent::Position(Some(t)));
+                        let _ = tx_in.send(PlayerEvent::Seeking(false));
+                    }
                 }
                 Err(_) => {
                     let _ = tx_in.send(PlayerEvent::Shutdown);
@@ -70,8 +86,8 @@ fn main() {
     // 模拟事件泵：进度每秒 +1（暂停时冻结）
     let tx_pump = tx.clone();
     let paused_pump = Arc::clone(&paused);
+    let pos_pump = Arc::clone(&pos);
     thread::spawn(move || {
-        let mut t = 0.0f64;
         let mut duration_sent = false;
         let mut last_paused: Option<bool> = None;
         loop {
@@ -84,11 +100,18 @@ fn main() {
                 let _ = tx_pump.send(PlayerEvent::Paused(Some(p)));
                 last_paused = Some(p);
             }
+            let t = {
+                let mut t = pos_pump.lock().unwrap();
+                if !p {
+                    *t += TICK_MS as f64 / 1000.0;
+                }
+                *t
+            };
             let _ = tx_pump.send(PlayerEvent::Position(Some(t)));
             if !p {
-                t += TICK_MS as f64 / 1000.0;
                 if let Some(pat) = pause_at {
-                    if t >= pat {
+                    let cur = *pos_pump.lock().unwrap();
+                    if cur >= pat {
                         paused_pump.store(true, Ordering::SeqCst);
                     }
                 }

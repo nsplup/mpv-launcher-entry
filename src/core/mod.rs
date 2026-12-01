@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aggregate::{aggregate_all, LauncherUpdate};
+use aggregate::{aggregate_all, Aggregator, LauncherUpdate};
 use dbus::Notifier;
 use election::{base_dir, take_handoff, write_handoff, ElectOutcome, Identity, Registry};
 use ipc::{FramedConn, Wire};
@@ -30,6 +30,8 @@ pub enum PlayerEvent {
     Duration(Option<f64>),
     Paused(Option<bool>),
     Idle(bool),
+    /// mpv `seeking` 属性变化：SEEK 开始/结束。
+    Seeking(bool),
     Shutdown,
 }
 
@@ -56,6 +58,11 @@ pub fn dlog(msg: impl std::fmt::Display) {
 
 const HANDOFF_SNAPSHOT_MAX_AGE_MS: u64 = 10_000;
 
+/// 上报节流：两次发送之间的最小间隔。
+const MIN_EMIT_INTERVAL: Duration = Duration::from_millis(500);
+/// 纯进度变化的上报门槛：差值 ≥1% 才值得发（其余字段变化不受此限）。
+const PROGRESS_DELTA_THRESHOLD: f64 = 0.01;
+
 enum Role {
     /// 尚未入网（下一轮触发选举）。
     Detached,
@@ -68,8 +75,46 @@ struct LeaderState {
     conns: HashMap<u32, FramedConn>,
     pending: Vec<FramedConn>,
     members: Vec<Member>,
+    /// SEEK 间隙兜底（随任期创建，易主自动重置）。
+    aggregator: Aggregator,
     last_beat: Instant,
     last_lease: Instant,
+}
+
+/// 上报节流门（唯一去重/限速层）。
+///
+/// `propose` 判定是否该发；发送成功后调用 `confirm` 提交。
+/// 发送失败不提交 → 下一轮自动重试，不会出现"缓存以为发过、实际没发"。
+struct EmitGate {
+    /// desktop → (最后成功下发的状态, 时间)
+    last_sent: HashMap<String, (LauncherUpdate, Instant)>,
+}
+
+impl EmitGate {
+    fn new() -> Self {
+        EmitGate { last_sent: HashMap::new() }
+    }
+
+    fn propose(&self, desktop: &str, u: &LauncherUpdate) -> bool {
+        match self.last_sent.get(desktop) {
+            None => true,
+            Some((prev, ts)) => {
+                if prev == u {
+                    return false; // 无任何变化
+                }
+                if Instant::now().duration_since(*ts) < MIN_EMIT_INTERVAL {
+                    return false; // 距上次发送太近
+                }
+                // 纯进度微变（<1%）不单独上报；其余字段变化（如 visible 翻转）放行
+                !(prev.progress_visible == u.progress_visible
+                    && (prev.progress - u.progress).abs() < PROGRESS_DELTA_THRESHOLD)
+            }
+        }
+    }
+
+    fn confirm(&mut self, desktop: &str, u: LauncherUpdate) {
+        self.last_sent.insert(desktop.to_string(), (u, Instant::now()));
+    }
 }
 
 /// 插件主入口（在独立线程上运行；panic 自吞，不影响 mpv）。
@@ -109,14 +154,15 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         state: PlayerState::default(),
         playing_since_ms: None,
         last_seen_ms: now_ms(),
+        last_action_ms: now_ms(),
     };
     let identity = Identity { pid: me.pid, start_ms: me.start_ms };
 
     let mut state = PlayerState::default();
     let mut notifier = Notifier::new();
+    let mut emit_gate = EmitGate::new();
     let mut role = Role::Detached;
     let mut last_leader_seen = Instant::now();
-    let mut last_emitted: Vec<(String, LauncherUpdate)> = Vec::new();
 
     loop {
         // 1) 消费本地播放事件
@@ -125,19 +171,25 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         loop {
             match rx.try_recv() {
                 Ok(PlayerEvent::Shutdown) => {
+                    dlog("received MPV_EVENT_SHUTDOWN → leaving");
                     shutdown = true;
                     break;
                 }
-                Ok(ev) => changed |= apply_event(&mut state, &mut me.playing_since_ms, ev),
+                Ok(ev) => changed |= apply_event(
+                    &mut state,
+                    &mut me.playing_since_ms,
+                    &mut me.last_action_ms,
+                    ev,
+                ),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    dlog("event channel disconnected (pump exited) → leaving");
                     shutdown = true;
                     break;
                 }
             }
         }
         if shutdown {
-            dlog("mpv shutdown → leaving");
             leave(&mut role, &base, &registry, &me);
             return;
         }
@@ -158,6 +210,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                         let _ = fc.send(&Wire::State {
                             state: state.clone(),
                             playing_since_ms: me.playing_since_ms,
+                            last_action_ms: me.last_action_ms,
                         });
                         dlog("joined existing leader as follower");
                         last_leader_seen = Instant::now();
@@ -171,6 +224,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                             conns: HashMap::new(),
                             pending: Vec::new(),
                             members,
+                            aggregator: Aggregator::new(),
                             last_beat: Instant::now(),
                             last_lease: Instant::now(),
                         };
@@ -188,6 +242,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     let _ = fc.send(&Wire::State {
                         state: state.clone(),
                         playing_since_ms: me.playing_since_ms,
+                        last_action_ms: me.last_action_ms,
                     });
                 }
                 match fc.poll() {
@@ -213,6 +268,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                     conns: HashMap::new(),
                                     pending: Vec::new(),
                                     members,
+                                    aggregator: Aggregator::new(),
                                     last_beat: Instant::now(),
                                     last_lease: Instant::now(),
                                 };
@@ -231,6 +287,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                 let _ = nfc.send(&Wire::State {
                                     state: state.clone(),
                                     playing_since_ms: me.playing_since_ms,
+                                    last_action_ms: me.last_action_ms,
                                 });
                                 last_leader_seen = Instant::now();
                                 taken = Role::Follower(nfc);
@@ -286,23 +343,20 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         }
         role = taken;
 
-        // 3) 仅 LEADER 聚合并上报
-        if let Role::Leader(ls) = &role {
+        // 3) 仅 LEADER 聚合并上报（EmitGate 单层去重/限速；SEEK 间隙兜底）
+        if let Role::Leader(ls) = &mut role {
             let updates = aggregate_all(&ls.members);
-            for (desktop, u) in updates {
-                if last_emitted
-                    .iter()
-                    .any(|(d, v)| d == &desktop && v == &u)
-                {
-                    continue; // 该组无变化
-                }
-                if notifier.emit(&desktop, u.clone()) {
-                    dlog(format!(
-                        "emit {} progress={:.3} visible={} count={} cvis={}",
-                        desktop, u.progress, u.progress_visible, u.count, u.count_visible
-                    ));
-                    last_emitted.retain(|(d, _)| d != &desktop);
-                    last_emitted.push((desktop, u));
+            for (desktop, raw) in updates {
+                let u = ls.aggregator.apply_fallback(&desktop, raw);
+                if emit_gate.propose(&desktop, &u) {
+                    if notifier.emit(&desktop, u.clone()) {
+                        emit_gate.confirm(&desktop, u.clone());
+                        dlog(format!(
+                            "emit {} progress={:.3} visible={}",
+                            desktop, u.progress, u.progress_visible
+                        ));
+                    }
+                    // 发送失败不 confirm，下一轮自动重试
                 }
             }
         }
@@ -316,7 +370,12 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
 // ---------------------------------------------------------------------------
 
 /// 将播放事件合并进本地状态，返回是否发生变化。
-fn apply_event(state: &mut PlayerState, playing_since: &mut Option<u64>, ev: PlayerEvent) -> bool {
+fn apply_event(
+    state: &mut PlayerState,
+    playing_since: &mut Option<u64>,
+    last_action: &mut u64,
+    ev: PlayerEvent,
+) -> bool {
     match ev {
         PlayerEvent::Position(p) => {
             if state.pos != p {
@@ -327,26 +386,39 @@ fn apply_event(state: &mut PlayerState, playing_since: &mut Option<u64>, ev: Pla
             }
         }
         PlayerEvent::Duration(d) => {
-            if state.duration != d {
-                state.duration = d;
-                true
-            } else {
-                false
+            let changed = state.duration != d;
+            state.duration = d;
+            if changed {
+                *last_action = now_ms(); // 切歌大致会经过 duration 变化
             }
+            changed
         }
         PlayerEvent::Paused(None) => false,
         PlayerEvent::Paused(p) => {
             let changed = state.paused != p;
             state.paused = p;
-            if p == Some(false) {
-                // （重新）开播
-                if playing_since.is_none() {
-                    *playing_since = Some(now_ms());
+            match p {
+                Some(false) => {
+                    // 仅"暂停→播放"的切换刷新，重复事件不刷
+                    if playing_since.is_none() {
+                        *playing_since = Some(now_ms());
+                        *last_action = now_ms();
+                    }
                 }
-            } else if p == Some(true) {
-                *playing_since = None;
+                Some(true) => {
+                    *playing_since = None;
+                }
+                None => {}
             }
             changed
+        }
+        PlayerEvent::Seeking(s) => {
+            let was = state.seeking.unwrap_or(false);
+            state.seeking = Some(s);
+            if was && !s {
+                *last_action = now_ms(); // SEEK 完成 → 视为用户操作
+            }
+            was != s
         }
         PlayerEvent::Idle(i) => {
             let mut changed = state.idle != Some(i);
@@ -414,6 +486,7 @@ impl LeaderState {
                             state: PlayerState::default(),
                             playing_since_ms: None,
                             last_seen_ms: now_ms(),
+                            last_action_ms: now_ms(), // 避免 0 值排最后
                         });
                     }
                     self.conns.insert(pid, pc);
@@ -431,11 +504,15 @@ impl LeaderState {
         for (pid, fc) in self.conns.iter_mut() {
             loop {
                 match fc.poll() {
-                    Ok(Some(Wire::State { state, playing_since_ms })) => {
+                    Ok(Some(Wire::State { state, playing_since_ms, last_action_ms })) => {
                         if let Some(m) = self.members.iter_mut().find(|m| m.pid == *pid) {
-                            if m.state != state || m.playing_since_ms != playing_since_ms {
+                            if m.state != state
+                                || m.playing_since_ms != playing_since_ms
+                                || m.last_action_ms != last_action_ms
+                            {
                                 m.state = state;
                                 m.playing_since_ms = playing_since_ms;
+                                m.last_action_ms = last_action_ms;
                                 changed = true;
                             }
                             m.last_seen_ms = now_ms();
@@ -559,4 +636,49 @@ fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
         }
     }
     dlog("leave() done");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_completion_refreshes_last_action() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
+        let t0 = action;
+        std::thread::sleep(Duration::from_millis(5));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(false));
+        assert!(action > t0);
+        assert_eq!(st.seeking, Some(false));
+    }
+
+    #[test]
+    fn resume_refreshes_last_action_only_on_transition() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(true)));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
+        let after_resume = action;
+        assert!(after_resume > 0);
+        std::thread::sleep(Duration::from_millis(5));
+        // 重复的 paused=false 不应刷新
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
+        assert_eq!(action, after_resume);
+    }
+
+    #[test]
+    fn duration_change_refreshes_last_action() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(100.0)));
+        let t0 = action;
+        std::thread::sleep(Duration::from_millis(5));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(200.0)));
+        assert!(action > t0);
+    }
 }

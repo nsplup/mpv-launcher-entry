@@ -1,7 +1,8 @@
 //! 手写的 mpv client.h 函数子集绑定。
 //!
-//! 只声明本插件实际用到的极少数 C 符号，构建期无需安装 mpv / libmpv-dev；
-//! 所有符号由 mpv 在运行期通过 dlopen 解析。
+//! 常量由 `build.rs` 在构建期生成：优先解析系统 mpv/client.h（可用环境变量
+//! `MPV_CLIENT_H` 显式指定路径），未找到时回退到与上游核对过的固定值。
+//! 所有符号由 mpv 在运行期通过 dlopen 解析，构建期无需安装 mpv。
 #![allow(non_camel_case_types, dead_code)]
 
 use std::os::raw::{c_char, c_double, c_int, c_void};
@@ -9,18 +10,8 @@ use std::os::raw::{c_char, c_double, c_int, c_void};
 /// mpv_handle —— 对 core 完全不透明，仅存在于本模块。
 pub type mpv_handle = c_void;
 
-// mpv_format
-pub const MPV_FORMAT_NONE: c_int = 0;
-pub const MPV_FORMAT_STRING: c_int = 1;
-pub const MPV_FORMAT_FLAG: c_int = 3;
-pub const MPV_FORMAT_INT64: c_int = 4;
-pub const MPV_FORMAT_DOUBLE: c_int = 5;
-
-// mpv_event_id（client.h 中与本文相关的取值）
-pub const MPV_EVENT_NONE: c_int = 0;
-pub const MPV_EVENT_SHUTDOWN: c_int = 1;
-pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 14;
-pub const MPV_EVENT_QUEUE_OVERFLOW: c_int = 24;
+// 常量（MPV_FORMAT_* / MPV_EVENT_*）由 build.rs 生成：
+include!(concat!(env!("OUT_DIR"), "/mpv_constants.rs"));
 
 /// struct mpv_event
 #[repr(C)]

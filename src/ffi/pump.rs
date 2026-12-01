@@ -29,6 +29,7 @@ pub(crate) fn run(
         observe(handle, "duration", bindings::MPV_FORMAT_DOUBLE);
         observe(handle, "pause", bindings::MPV_FORMAT_FLAG);
         observe(handle, "idle-active", bindings::MPV_FORMAT_FLAG);
+        observe(handle, "seeking", bindings::MPV_FORMAT_FLAG);
     }
 
     loop {
@@ -98,6 +99,11 @@ unsafe fn read_property(
             let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
             PlayerEvent::Idle(v != 0)
         }
+        ("seeking", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
+            let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
+            PlayerEvent::Seeking(v != 0)
+        }
+        ("seeking", _) => PlayerEvent::Seeking(false),
         _ => return None,
     };
     Some((name, ev))

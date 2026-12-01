@@ -7,7 +7,9 @@ MPV C 插件（Rust 实现）：把播放进度上报给桌面 launcher（Unity 
 ## 特性
 
 - **LauncherEntry 上报**：向 Session Bus 广播 `com.canonical.Unity.LauncherEntry.Update`
-  信号，属性含 `progress` / `progress-visible` / `count` / `count-visible`。
+  信号，属性含 `progress` / `progress-visible`（不携带 count/count-visible）。
+- **上报节流**：两次信号至少间隔 500ms；纯进度变化需 ≥1% 才上报（可见性翻转、
+  播放状态切换等离散变化不受此限，立即下发）。
 - **多实例协同**：各 mpv 实例通过 UDS（`$XDG_RUNTIME_DIR/mpv-le/`）共享状态，
   只有 LEADER 聚合并发信号；`XDG_RUNTIME_DIR` 不可用时回退 `/tmp/mpv-le-<uid>/`
   （0700，按 UID 隔离）。
@@ -17,10 +19,13 @@ MPV C 插件（Rust 实现）：把播放进度上报给桌面 launcher（Unity 
   - **再选举**：leader 崩溃（如 `kill -9`）后，follower 在心跳超时（≤4s）内
     通过 flock 串行化的候选流程重新选举，租约 + 唯一 socket 双重防脑裂。
 - **聚合规则**：
-  - 有实例在播放 → 进度取「最近开始播放」的实例，`count` = 播放中的实例数；
-  - 全部暂停 → 只要有合法 progress（pos + duration）`progress-visible` 保持 true，
-    `count-visible` = false；
-  - 全部空闲 → 隐藏进度。
+  - 有实例在播放 → 进度取 primary，判据为 `(last_action_ms, playing_since_ms,
+    pid)` 降序 —— "用户最近操作过的那个"（SEEK 完成、暂停→播放、切歌都会刷新
+    last_action_ms）；
+  - 全部暂停 → 只要有合法 progress（pos + duration）`progress-visible` 保持 true；
+  - 全部空闲 → 隐藏进度；
+  - **SEEK 间隙兜底**：SEEK 期间 `time-pos`/`duration` 短暂不可用时，用上次有效
+    值顶住（≤3s），进度条不闪没；`seeking→false` 后自动跳到新位置。
 - **按 desktop 分组**：成员可各自声明不同的 desktop 文件名，分组独立上报。
 
 ## 安装
@@ -33,7 +38,7 @@ cp launcher_entry.so ~/.config/mpv/scripts/
 重启 mpv 即生效。验证信号（需要 Session Bus）：
 
 ```bash
-dbus-monitor "type='signal',interface='com.canonical.Unity.LauncherEntry.Update'"
+dbus-monitor "type='signal',interface='com.canonical.Unity.LauncherEntry',member='Update'"
 ```
 
 ## 配置（script-opts）
@@ -71,11 +76,22 @@ cp target/release/libmpv_launcher_entry.so ~/.config/mpv/scripts/launcher_entry.
 ```
 
 依赖：仅 Rust 稳定工具链（zbus 为纯 Rust 实现，无需 libdbus）。
-mpv client.h 绑定为手写子集，构建期无需安装 mpv。
+
+**mpv 常量探测**：`build.rs` 在构建期按以下顺序探测 `mpv/client.h` 并解析
+`MPV_EVENT_*` / `MPV_FORMAT_*` 枚举值（防止手抄漂移）：
+1. 环境变量 `MPV_CLIENT_H`（显式指定 client.h 路径）；
+2. `pkg-config --variable=includedir mpv`；
+3. `pkg-config --cflags mpv` 的 -I 目录；
+4. `/usr/include`、`/usr/local/include`。
+未找到头文件时回退到与上游核对过的固定值（`MPV_EVENT_PROPERTY_CHANGE = 22`
+等）——已安装 mpv 的机器构建时会自动采用真实头文件值。
+
+mpv client.h 绑定为手写子集，构建期无需安装 mpv 也可编译。
 
 ## 无 mpv 环境联调
 
-`le-mock` 模拟 mpv 实例（进度每秒 +1，stdin `q` 模拟退出、`p` 切换暂停）：
+`le-mock` 模拟 mpv 实例（进度每秒 +1，stdin：`q` 模拟退出、`p` 切换暂停、
+`s` 模拟 SEEK）：
 
 ```bash
 bash tests/itest.sh all   # 覆盖禅让（handoff）与 kill -9 再选举（kill9）两种场景
@@ -89,6 +105,8 @@ bash tests/itest.sh all   # 覆盖禅让（handoff）与 kill -9 再选举（kil
   （状态机、IPC、选举、聚合、DBus）。
 - 两个世界只通过 `std::sync::mpsc` 传递 owned 数据。
 - 插件线程全部 `catch_unwind`，panic 不会击穿到 mpv。
+- `mpv_open_cplugin` 遵循 mpv 官方生命周期契约：阻塞至收到 `MPV_EVENT_SHUTDOWN`
+  并完成收尾后才返回（返回即被 mpv 销毁 handle）。
 
 ## 故障排查
 

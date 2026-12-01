@@ -18,7 +18,12 @@ pub enum Wire {
     /// follower → leader：入会自我介绍。
     Hello { pid: u32, start_ms: u64, desktop: String },
     /// follower → leader：本地播放状态变化。
-    State { state: PlayerState, playing_since_ms: Option<u64> },
+    State {
+        state: PlayerState,
+        playing_since_ms: Option<u64>,
+        /// 用户最近操作时刻（SEEK 完成 / 恢复播放 / 切歌）。
+        last_action_ms: u64,
+    },
     /// leader → 全员：成员表心跳（禅让/再选举的依据）。
     Members { members: Vec<Member> },
     Ping { ts_ms: u64 },

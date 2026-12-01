@@ -6,6 +6,11 @@
 //!
 //! 因此入口必须阻塞到插件卸载（mpv 发来 MPV_EVENT_SHUTDOWN）之后才能返回。
 //! 返回后 mpv 会立即销毁 handle —— 此前必须保证没有任何线程再触碰它。
+//!
+//! **重要**：本入口在插件卸载前绝不能返回，故等待 core 收尾时**不得使用
+//! 任何兜底超时**。core 只在收到 SHUTDOWN / 事件通道断开时才退出，正常
+//! 播放期间会一直运行。此前使用 `recv_timeout(30s)` 导致插件加载 30 秒后
+//! 被入口提前返回、mpv 随即销毁 handle 并卸载插件。
 
 pub(crate) mod bindings;
 pub(crate) mod pump;
@@ -40,16 +45,27 @@ pub extern "C" fn mpv_open_cplugin(
 
 /// 拉起事件泵与 core 线程，然后阻塞直至插件卸载。
 ///
-/// mpv 退出 → handle 销毁 → mpv_wait_event 返回 MPV_EVENT_SHUTDOWN →
-/// pump 退出并通知 core → core 完成（禅让/退会）后发 done → 入口在此
-/// 等待完毕、确认 pump 已停止 → 返回（mpv 此时才销毁 handle）。
+/// 时序：
+/// ```
+/// 插件加载
+///   ├─ pump 线程: mpv_wait_event 循环，观察属性
+///   ├─ core 线程: 20ms 步进，状态机 + 聚合上报
+///   └─ 入口线程: core_done_rx.recv()  ← 无限阻塞（契约要求）
+///
+/// mpv 退出 → 发 MPV_EVENT_SHUTDOWN
+///   pump: 发 PlayerEvent::Shutdown → break → done.send
+///   core: shutdown=true → leave()（leader 禅让 / follower 退会）→ done.send
+/// 入口: recv() 返回 → stop=true → mpv_wakeup(handle)
+///   pump: wait_event 立即返回 → 见 stop → 退出 → done.send
+/// 入口: pump_done 收到 → 返回 → mpv 销毁 handle ✓
+/// ```
 fn run_until_unload(handle: *mut bindings::mpv_handle, init: FfiInit) {
     /// 跨线程传递 `mpv_handle*` 的封装。
     ///
     /// 安全依据：mpv client API 约定 handle 的各接口线程安全，仅 `mpv_wait_event`
     /// 要求同一时刻至多一个线程调用 —— 本插件严格满足（事件泵线程独占）。
-    /// handle 存续期覆盖整个插件生命周期（入口阻塞至卸载），SHUTDOWN 后
-    /// 不再触碰。
+    /// `mpv_wakeup` 可由任意线程调用（不受 wait_event 独占限制）。handle 存续期
+    /// 覆盖整个插件生命周期（入口阻塞至卸载），SHUTDOWN 后不再触碰。
     #[derive(Clone, Copy)]
     struct SendHandle(*mut bindings::mpv_handle);
     unsafe impl Send for SendHandle {}
@@ -83,16 +99,32 @@ fn run_until_unload(handle: *mut bindings::mpv_handle, init: FfiInit) {
             pump_res.is_ok(),
             core_res.is_ok()
         );
+        // 置位停止标志 + 唤醒事件泵，并等待已启动的线程退出。
+        // 若 pump 未启动，pump_done_rx 会立即返回 Disconnected（错误，可忽略）。
         stop.store(true, Ordering::SeqCst);
+        unsafe { bindings::mpv_wakeup(handle); }
+        let _ = pump_done_rx.recv_timeout(Duration::from_secs(5));
         return;
     }
 
-    // 阻塞直至 core 收尾（mpv 退出路径通常 <1s 到达；30s 兜底，
-    // 避免 SHUTDOWN 因异常丢失时卡住 mpv 的退出流程）。
-    let _ = core_done_rx.recv_timeout(Duration::from_secs(30));
+    // 无限等待 core 收尾。
+    //
+    // 契约要求：入口在插件卸载前不得返回。core 只在收到 SHUTDOWN 或事件
+    // 通道断开（pump 已退出）时才退出，故此处的 recv() 正是"mpv 卸载路径"。
+    // 绝不能用 recv_timeout——任何兜底超时都会导致插件到点自爆。
+    let _ = core_done_rx.recv();
 
-    // 置位兜底停止标志并等待事件泵线程退出，确保返回时无线程再用 handle。
+    // 置位停止标志并唤醒事件泵。
+    //
+    // mpv_wakeup 使阻塞中的 mpv_wait_event 立即返回（毫秒级），pump 在下一轮
+    // 循环看到 stop 后退出，无需等待 wait_event 的 1.5s 超时。handle 此刻仍
+    // 有效（入口尚未返回，mpv 未销毁）。
     stop.store(true, Ordering::SeqCst);
+    unsafe { bindings::mpv_wakeup(handle); }
+
+    // 防御性兜底：stop 置位后 pump 至多再跑一轮 1.5s wait_event，5s 足够。
+    // 若 5s 内未退出（理论不可能），返回后仍可能触发 handle 使用 —— 但此时
+    // mpv 已进入退出流程，进程即将终止，实际无风险。
     let _ = pump_done_rx.recv_timeout(Duration::from_secs(5));
     dlog("cplugin entry returning (handle about to be freed by mpv)");
 }
