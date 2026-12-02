@@ -15,7 +15,8 @@
 //!
 //! ## 再选举
 //! follower 检测到 hub 断连 / 心跳超时后进入候选流程（flock 串行）：
-//! 租约有效且可达则回归追随；否则登记候选并留出稳定窗让“资历更老者”先登记；
+//! 租约有效、hub.sock 在位且可达则回归追随；租约有效但 socket 文件缺失视作
+//! 孤儿租约（leader 已退出），直接登记候选并留出稳定窗让“资历更老者”先登记；
 //! 稳定窗后仍是候选中最老者 → 抢绑 hub.sock 成为新 leader。
 //!
 //! ## 防脑裂
@@ -305,14 +306,21 @@ pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
         };
         let mut data = guard.load();
 
-        // 2) 租约仍有效 → 说明 leader 或许健在，多试几次连接
+        // 2) 租约仍有效 → 说明 leader 或许健在，多试几次连接。
+        //    例外：hub.sock 文件根本不存在 —— 在位的 leader 必然持有该文件，
+        //    文件缺失说明租约对应 leader 已退出/其 socket 已丢失（孤儿租约），
+        //    视作失效，直接进入候选流程，避免"租约有效但不可达"的空转卡死。
         if let Some(lease) = &data.lease {
             if lease.expires_ms > now_ms() {
-                drop(guard);
-                if let Some(s) = connect_retry(base, 6, Duration::from_millis(50)) {
-                    return ElectOutcome::Followed(s);
+                if !base.join(HUB_SOCK_NAME).exists() {
+                    dlog("election: lease present but hub.sock missing → treating lease as stale");
+                } else {
+                    drop(guard);
+                    if let Some(s) = connect_retry(base, 6, Duration::from_millis(50)) {
+                        return ElectOutcome::Followed(s);
+                    }
+                    continue; // 租约名义有效但不可达 → 下一轮视作失效
                 }
-                continue; // 租约名义有效但不可达 → 下一轮视作失效
             }
         }
 

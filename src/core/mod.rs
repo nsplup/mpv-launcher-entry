@@ -639,9 +639,11 @@ fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
             } else {
                 dlog("no living member to hand off to");
             }
-            // 4) 告别全员
+            // 4) 告别全员。注意：此处绝不能再 unlink hub.sock —— 继任者此刻已
+            //    绑定新的 hub.sock，再删一次会把它的 socket 文件删掉，使其变成
+            //    "孤儿 leader"（仍可上报，但其他 follower 永远连不上它，
+            //    只能等它退出后重新选举，进度同步出现数秒空窗）。
             ls.broadcast(&Wire::Goodbye { pid: me.pid });
-            let _ = std::fs::remove_file(election::hub_sock(base));
             dlog("leader left cleanly");
         }
         Role::Follower(fc) => {
