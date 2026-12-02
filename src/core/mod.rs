@@ -615,35 +615,39 @@ fn renew_lease(registry: &Registry, identity: &Identity) {
 
 fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
     match role {
-        Role::Leader(ls) => {
-            // 1) 快照 + 清租约（继任者选举的依据）
-            write_handoff(registry, ls.members.clone());
-            // 2) unlink hub.sock，为继任者腾位（先于 Handoff 发送）
-            let _ = std::fs::remove_file(election::hub_sock(base));
-            // 3) 选资历最老的存活继任者
-            let cutoff = now_ms().saturating_sub(election::STALE_MEMBER_MS);
-            let mut cands: Vec<&Member> = ls
+                Role::Leader(ls) => {
+            // 即将退出的 leader 自身不应出现在交接快照 / Handoff 消息中。
+            // 否则继任者会在 prune_stale 的 4s 宽限期内把它当作存活成员；
+            // 若它的 last_action_ms 最大（刚被 SEEK 过），会被选为 primary，
+            // launcher 继续显示已退出实例的进度，直到 prune 后才跳变。
+            let survivors: Vec<Member> = ls
                 .members
                 .iter()
-                .filter(|m| m.pid != me.pid && m.last_seen_ms > cutoff)
+                .filter(|m| m.pid != me.pid)
+                .cloned()
+                .collect();
+
+            write_handoff(registry, survivors.clone());
+            let _ = std::fs::remove_file(election::hub_sock(base));
+
+            let cutoff = now_ms().saturating_sub(election::STALE_MEMBER_MS);
+            let mut cands: Vec<&Member> = survivors
+                .iter()
+                .filter(|m| m.last_seen_ms > cutoff)
                 .collect();
             cands.sort_by_key(|m| (m.start_ms, m.pid));
             if let Some(succ) = cands.first() {
                 dlog(format!("handing off to pid={}", succ.pid));
                 if let Some(fc) = ls.conns.get_mut(&succ.pid) {
-                    let _ = fc.send(&Wire::Handoff { members: ls.members.clone() });
-                    // 等 ACK（有界）
+                    let _ = fc.send(&Wire::Handoff { members: survivors.clone() });
                     let _ = fc.stream().set_read_timeout(Some(Duration::from_millis(300)));
                     let _ = fc.poll();
                 }
             } else {
                 dlog("no living member to hand off to");
             }
-            // 4) 告别全员。注意：此处绝不能再 unlink hub.sock —— 继任者此刻已
-            //    绑定新的 hub.sock，再删一次会把它的 socket 文件删掉，使其变成
-            //    "孤儿 leader"（仍可上报，但其他 follower 永远连不上它，
-            //    只能等它退出后重新选举，进度同步出现数秒空窗）。
             ls.broadcast(&Wire::Goodbye { pid: me.pid });
+            // 注意：此处绝不能再 unlink hub.sock —— 继任者已绑好新 socket。
             dlog("leader left cleanly");
         }
         Role::Follower(fc) => {
