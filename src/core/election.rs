@@ -19,8 +19,9 @@
 //! 稳定窗后仍是候选中最老者 → 抢绑 hub.sock 成为新 leader。
 //!
 //! ## 防脑裂
-//! 任一时刻至多一个进程绑着 hub.sock；租约 + flock 双保险；“复活”的旧 leader
-//! 会在下一次写租约/绑定时发现 socket 已易主而自动降级。
+//! 任一时刻至多一个进程绑着 hub.sock；租约 + flock 双保险；续租时校验租约归属，
+//! 未过期的他人租约不会被覆盖——“复活”的旧 leader 无法劫持新 leader 的租约，
+//! 其自身也不再被任何成员追随（实际通信走唯一的 hub.sock）。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -363,7 +364,10 @@ pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
         return match bind_hub(base) {
             BindResult::Bound(l) => ElectOutcome::Elected(l),
             BindResult::AlreadyServed(s) => ElectOutcome::Followed(s),
-            BindResult::Failed(_) => ElectOutcome::Failed,
+            BindResult::Failed(e) => {
+                dlog(format!("election: bind_hub failed after winning claims: {e}"));
+                ElectOutcome::Failed
+            }
         };
     }
     ElectOutcome::Failed
@@ -394,8 +398,28 @@ pub fn take_handoff(registry: &Registry, max_age_ms: u64) -> Option<Vec<Member>>
 }
 
 /// leader 任期内的租约续期。
+///
+/// 只在租约空闲（无租约或已过期）或归属自己时才写入；租约已易主且未过期时
+/// 不覆盖——否则被冻结后“复活”的旧 leader 会劫持新 leader 的租约，使 follower
+/// 在“租约名义有效但 leader 不可达”时反复重试、无法完成再选举。
 pub fn renew_lease(registry: &Registry, me: &Identity) {
     registry.mutate(|d| {
+        let now = now_ms();
+        let takeover_ok = match &d.lease {
+            None => true,
+            Some(l) => {
+                (l.leader_pid == me.pid && l.leader_start_ms == me.start_ms)
+                    || l.expires_ms <= now
+            }
+        };
+        if !takeover_ok {
+            dlog(format!(
+                "renew_lease: lease held by pid={} start={} (unexpired) — not overwriting",
+                d.lease.as_ref().unwrap().leader_pid,
+                d.lease.as_ref().unwrap().leader_start_ms,
+            ));
+            return;
+        }
         d.lease = Some(Lease {
             leader_pid: me.pid,
             leader_start_ms: me.start_ms,
@@ -419,5 +443,36 @@ mod tests {
     #[test]
     fn uid_parses() {
         assert!(uid() < 65536);
+    }
+
+    /// 回归：他人未过期的租约不得被续租覆盖（防"复活"旧 leader 劫持租约）。
+    #[test]
+    fn renew_lease_does_not_hijack_foreign_lease() {
+        let dir = std::env::temp_dir().join(format!("le-election-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(&dir);
+        let me = Identity { pid: 1000, start_ms: 5000 };
+
+        // 他人未过期租约 → 续租必须无效
+        reg.mutate(|d| {
+            d.lease = Some(Lease { leader_pid: 2000, leader_start_ms: 4000, expires_ms: now_ms() + 10_000 })
+        });
+        renew_lease(&reg, &me);
+        assert_eq!(reg.load().lease.unwrap().leader_pid, 2000);
+
+        // 他人已过期租约 → 可接管
+        reg.mutate(|d| {
+            d.lease = Some(Lease { leader_pid: 2000, leader_start_ms: 4000, expires_ms: now_ms().saturating_sub(1) })
+        });
+        renew_lease(&reg, &me);
+        let l = reg.load().lease.unwrap();
+        assert_eq!(l.leader_pid, 1000);
+        assert_eq!(l.leader_start_ms, 5000);
+
+        // 自己的租约 → 正常续期
+        renew_lease(&reg, &me);
+        assert_eq!(reg.load().lease.unwrap().leader_pid, 1000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,11 +1,16 @@
 # 编译输出目录
 /target/
+
+# Makefile 产物（dist/launcher_entry.so）
+/dist/
+
+# 本地临时/联调输出（tests/itest.sh 等）
+/tmp/
 /*.so
 
-# Cargo 依赖锁文件说明：
-# - 如果是二进制应用（Binary），建议将 Cargo.lock 纳入版本控制以确保构建一致性。
-# - 如果是库（Library），通常建议忽略 Cargo.lock。
-Cargo.lock
+# Cargo 依赖锁文件：
+# 本项目产物是 cdylib 插件 + le-mock 二进制，按惯例应提交 Cargo.lock
+# 以保证构建可重现（因此不在忽略列表中）。
 
 # Rust 编译器临时备份文件
 *.rs.bk

@@ -70,12 +70,3 @@ impl Notifier {
         Ok(())
     }
 }
-
-/// 供测试/外部检查属性字典构成（无副作用）。
-#[allow(dead_code)]
-pub(crate) fn props_for_test(u: &LauncherUpdate) -> HashMap<&'static str, Value<'_>> {
-    let mut props: HashMap<&str, Value> = HashMap::new();
-    props.insert("progress", Value::F64(u.progress));
-    props.insert("progress-visible", Value::Bool(u.progress_visible));
-    props
-}

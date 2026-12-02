@@ -111,7 +111,8 @@ impl EmitGate {
                 if Instant::now().duration_since(*ts) < MIN_EMIT_INTERVAL {
                     return false; // 距上次发送太近
                 }
-                // 纯进度微变（<1%）不单独上报；其余字段变化（如 visible 翻转）放行
+                // 纯进度微变（<1%）不单独上报；其余字段变化（如 visible 翻转）
+                // 不受 1% 门槛限制，但仍受上面 500ms 节流窗口约束（最多延迟一窗）。
                 !(prev.progress_visible == u.progress_visible
                     && (prev.progress - u.progress).abs() < PROGRESS_DELTA_THRESHOLD)
             }

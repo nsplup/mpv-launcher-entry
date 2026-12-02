@@ -321,7 +321,11 @@ mod tests {
         b.last_action_ms = 50;
         let u = aggregate(&[&a, &b]);
         assert!(!u.has_playing);
-        assert!(!(u.progress - 0.7).abs() < 1e-9, "progress={}", u.progress);
+        // a（SEEK 中、pos 暂不可用）必须是候选胜出者，而不是回落到 b
+        assert_eq!(u.primary_pid, 1);
+        // a 的 ratio 不可用：纯聚合下 visible=false、progress=0.0
+        assert!(!u.progress_visible);
+        assert_eq!(u.progress, 0.0);
     }
 
     #[test]

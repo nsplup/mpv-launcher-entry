@@ -46,7 +46,7 @@ pub extern "C" fn mpv_open_cplugin(
 /// 拉起事件泵与 core 线程，然后阻塞直至插件卸载。
 ///
 /// 时序：
-/// ```
+/// ```text
 /// 插件加载
 ///   ├─ pump 线程: mpv_wait_event 循环，观察属性
 ///   ├─ core 线程: 20ms 步进，状态机 + 聚合上报

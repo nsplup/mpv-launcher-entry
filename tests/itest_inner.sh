@@ -6,7 +6,10 @@ MODE="${1:-handoff}"
 TMP="$LE_TMP"; BIN="$LE_BIN"; export XDG_RUNTIME_DIR="$LE_XDG"
 
 echo "=== inner test start, mode=$MODE, XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR ==="
-rm -f "$TMP/hub.sock" "$TMP/registry.lock"
+# 运行时目录是 $XDG_RUNTIME_DIR/mpv-le/（见 src/core/election.rs base_dir()）
+rm -f "$XDG_RUNTIME_DIR/mpv-le/hub.sock" "$XDG_RUNTIME_DIR/mpv-le/registry.lock"
+# all 模式下 inner 会被跑两轮（handoff/kill9），先清掉上一轮的 fifo
+rm -f "$TMP/a.in" "$TMP/b.in"
 mkfifo "$TMP/a.in" "$TMP/b.in"
 
 stdbuf -oL dbus-monitor > "$TMP/mon.log" 2>&1 &

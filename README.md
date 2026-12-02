@@ -8,8 +8,9 @@ MPV C 插件（Rust 实现）：把播放进度上报给桌面 launcher（Unity 
 
 - **LauncherEntry 上报**：向 Session Bus 广播 `com.canonical.Unity.LauncherEntry.Update`
   信号，属性含 `progress` / `progress-visible`（不携带 count/count-visible）。
-- **上报节流**：两次信号至少间隔 500ms；纯进度变化需 ≥1% 才上报（可见性翻转、
-  播放状态切换等离散变化不受此限，立即下发）。
+- **上报节流**：两次信号至少间隔 500ms；纯进度变化需 ≥1% 才上报
+  （1% 门槛只约束纯进度微变；primary 实例切换不受任何节流限制、立即下发，
+  其余离散变化最多延迟一个节流窗口）。
 - **多实例协同**：各 mpv 实例通过 UDS（`$XDG_RUNTIME_DIR/mpv-le/`）共享状态，
   只有 LEADER 聚合并发信号；`XDG_RUNTIME_DIR` 不可用时回退 `/tmp/mpv-le-<uid>/`
   （0700，按 UID 隔离）。
@@ -19,9 +20,9 @@ MPV C 插件（Rust 实现）：把播放进度上报给桌面 launcher（Unity 
   - **再选举**：leader 崩溃（如 `kill -9`）后，follower 在心跳超时（≤4s）内
     通过 flock 串行化的候选流程重新选举，租约 + 唯一 socket 双重防脑裂。
 - **聚合规则**：
-  - 有实例在播放 → 进度取 primary，判据为 `(last_action_ms, playing_since_ms,
-    pid)` 降序 —— "用户最近操作过的那个"（SEEK 完成、暂停→播放、切歌都会刷新
-    last_action_ms）；
+  - 有实例在播放 → 进度取 primary，判据为 `(seeking, last_action_ms,
+    playing_since_ms, pid)` 降序 —— "用户最近操作过的那个"（SEEK 开始/完成、
+    暂停→播放、切歌都会刷新 last_action_ms）；
   - 全部暂停 → 只要有合法 progress（pos + duration）`progress-visible` 保持 true；
   - 全部空闲 → 隐藏进度；
   - **SEEK 间隙兜底**：SEEK 期间 `time-pos`/`duration` 短暂不可用时，用上次有效
@@ -71,9 +72,14 @@ $XDG_RUNTIME_DIR/mpv-le/          # 回退：/tmp/mpv-le-<uid>/（0700）
 ## 从源码构建
 
 ```bash
-cargo build --release
-cp target/release/libmpv_launcher_entry.so ~/.config/mpv/scripts/launcher_entry.so
+make dist    # 等价于 cargo build --release 后复制到 dist/launcher_entry.so
+cp dist/launcher_entry.so ~/.config/mpv/scripts/launcher_entry.so
+# 或一步到位：
+make install
 ```
+
+其他日常指令：`make build`（debug 构建）、`make test`（单元测试）、
+`make itest`（多实例集成测试）、`make mock`（启动 le-mock）、`make clean`。
 
 依赖：仅 Rust 稳定工具链（zbus 为纯 Rust 实现，无需 libdbus）。
 
@@ -114,3 +120,6 @@ bash tests/itest.sh all   # 覆盖禅让（handoff）与 kill -9 再选举（kil
 - 桌面上看不到进度：确认 launcher 支持 LauncherEntry 协议且对应应用图标已固定；
   确认 `desktop=` 与实际 desktop 文件名一致。
 - 多实例只有一个上报：这是设计行为（仅 LEADER 发信号）。
+- 日志出现 `bind_hub failed ... path must be shorter than SUN_LEN`：Unix domain
+  socket 路径超过 108 字节（`mpv-le/hub.sock` 前的基目录须 ≤99 字符）。通常是
+  `XDG_RUNTIME_DIR` 本身路径过深所致；用更浅的运行时目录即可。
