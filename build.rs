@@ -25,6 +25,8 @@ const NEEDED: &[(&str, i64)] = &[
     ("MPV_EVENT_SHUTDOWN", 1),
     // 关键：PROPERTY_CHANGE 的真实值是 22（14 是早已废弃的旧编号）
     ("MPV_EVENT_PROPERTY_CHANGE", 22),
+    // 文件加载完成（启动 / 切歌）。夺权事件来源，见 core::PlayerEvent::FileLoaded。
+    ("MPV_EVENT_FILE_LOADED", 8),
     ("MPV_EVENT_QUEUE_OVERFLOW", 24),
 ];
 

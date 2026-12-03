@@ -9,15 +9,23 @@ pub struct PlayerState {
     pub pos: Option<f64>,
     pub duration: Option<f64>,
     pub idle: Option<bool>,
-    /// SEEK 期间为 Some(true)（mpv `seeking` 属性）。
+    /// SEEK 期间为 Some(true)（mpv `seeking` 属性）。仅用于变更检测，
+    /// 不参与 primary 选取（primary 由事件驱动仲裁决定）。
     #[serde(default)]
     pub seeking: Option<bool>,
+    /// 窗口是否有输入焦点（mpv `focused` 属性）。**仅用于兜底排序**，
+    /// 不触发 primary 切换（焦点事件太嘈杂）。
+    #[serde(default)]
+    pub focused: bool,
+    /// 是否处于全屏（mpv `fullscreen` 属性）。进入全屏是夺权事件，
+    /// 退出全屏仅刷新 last_action，不夺权。
+    #[serde(default)]
+    pub fullscreen: bool,
 }
 
 impl PlayerState {
     /// 是否"正在播放"：非空闲、非暂停。
-    /// 注意：pos 的有效性交给 ratio() 单独判定，此处不要求 pos 存在，
-    /// 否则 SEEK 间隙 pos=None 会让实例掉出 playing 组，状态闪断。
+    /// 注意：pos 的有效性交给 ratio() 单独判定，此处不要求 pos 存在。
     /// `paused == None` 视作未暂停（mpv 偶发 pause 事件 data 缺失）。
     pub fn playing(&self) -> bool {
         self.idle != Some(true) && self.paused != Some(true)
@@ -37,8 +45,8 @@ pub struct Member {
     pub playing_since_ms: Option<u64>,
     /// leader 维护的存活时间戳（epoch ms）。
     pub last_seen_ms: u64,
-    /// 用户最近一次操作时刻：SEEK 完成 / 暂停→播放 / 切歌（duration 变化）时刷新。
-    /// 聚合时选 primary/candidate 的首要判据（"用户刚点的那个"）。
+    /// 用户最近一次操作时刻（SEEK / resume / 切歌 / 全屏切换 / 暂停）。
+    /// 兜底排序的 tie-breaker，不再作为 primary 选取的首要判据。
     #[serde(default)]
     pub last_action_ms: u64,
 }

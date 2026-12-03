@@ -2,6 +2,14 @@
 //!
 //! 事件流：ffi 事件泵 → mpsc → run_core；本地状态变化即时上报；
 //! 仅 LEADER 聚合成员状态并做 DBus 上报。
+//!
+//! ## primary 仲裁
+//!
+//! 事件驱动粘性持有者（见 `aggregate` 模块文档）。夺权事件
+//! （`FileLoaded` / `Paused(false)` / `Seeking(true)` / `Fullscreen(true)`）
+//! 由 `apply_event` 返回的 `intent` 标记；leader 侧调用
+//! `Aggregator::on_intent` 锁定 primary，follower 侧通过 `Wire::State.intent`
+//! 上报给 leader。
 
 pub mod aggregate;
 pub mod dbus;
@@ -30,8 +38,14 @@ pub enum PlayerEvent {
     Duration(Option<f64>),
     Paused(Option<bool>),
     Idle(bool),
-    /// mpv `seeking` 属性变化：SEEK 开始/结束。
+    /// mpv `seeking` 属性变化。`Seeking(true)` 是夺权事件（开始拖拽）。
     Seeking(bool),
+    /// mpv `file-loaded` 事件。夺权事件（启动 / 切歌）。
+    FileLoaded,
+    /// mpv `fullscreen` 属性变化。进入全屏是夺权事件，退出不是。
+    Fullscreen(bool),
+    /// mpv `focused` 属性变化。**非夺权**，仅用于兜底排序。
+    Focused(bool),
     Shutdown,
 }
 
@@ -64,7 +78,6 @@ const MIN_EMIT_INTERVAL: Duration = Duration::from_millis(500);
 const PROGRESS_DELTA_THRESHOLD: f64 = 0.01;
 
 enum Role {
-    /// 尚未入网（下一轮触发选举）。
     Detached,
     Follower(FramedConn),
     Leader(LeaderState),
@@ -77,18 +90,14 @@ struct LeaderState {
     members: Vec<Member>,
     /// pid → (start_ms, desktop)：成员被 prune 后重建所需的身份信息。
     meta: HashMap<u32, (u64, String)>,
-    /// SEEK 间隙兜底（随任期创建，易主自动重置）。
+    /// 事件驱动持有者 + SEEK 间隙兜底（随任期创建，易主自动重置）。
     aggregator: Aggregator,
     last_beat: Instant,
     last_lease: Instant,
 }
 
 /// 上报节流门（唯一去重/限速层）。
-///
-/// `propose` 判定是否该发；发送成功后调用 `confirm` 提交。
-/// 发送失败不提交 → 下一轮自动重试，不会出现"缓存以为发过、实际没发"。
 struct EmitGate {
-    /// desktop → (最后成功下发的状态, 时间)
     last_sent: HashMap<String, (LauncherUpdate, Instant)>,
 }
 
@@ -102,19 +111,15 @@ impl EmitGate {
             None => true,
             Some((prev, ts)) => {
                 if prev == u {
-                    return false; // 无任何变化
+                    return false;
                 }
                 // primary 实例切换是语义跳变：立即下发，不受节流约束。
-                // 否则 launcher 会继续显示旧实例的进度长达 MIN_EMIT_INTERVAL
-                // —— 这正是多实例下 SEEK 时"进度回落到其他实例"的直接原因。
                 if prev.primary_pid != u.primary_pid {
                     return true;
                 }
                 if Instant::now().duration_since(*ts) < MIN_EMIT_INTERVAL {
-                    return false; // 距上次发送太近
+                    return false;
                 }
-                // 纯进度微变（<1%）不单独上报；其余字段变化（如 visible 翻转）
-                // 不受 1% 门槛限制，但仍受上面 500ms 节流窗口约束（最多延迟一窗）。
                 !(prev.progress_visible == u.progress_visible
                     && (prev.progress - u.progress).abs() < PROGRESS_DELTA_THRESHOLD)
             }
@@ -126,14 +131,11 @@ impl EmitGate {
     }
 }
 
-/// 插件主入口（在独立线程上运行；panic 自吞，不影响 mpv）。
 pub fn run_core(rx: Receiver<PlayerEvent>, init: FfiInit) {
     let (done, _) = std::sync::mpsc::channel();
     run_core_with_done(rx, init, done);
 }
 
-/// 同 [`run_core`]，但在收尾（含 panic 路径）后向 `done` 发送完成信号，
-/// 供 ffi 入口在返回前等待插件完全收尾（mpv 生命周期契约）。
 pub fn run_core_with_done(rx: Receiver<PlayerEvent>, init: FfiInit, done: std::sync::mpsc::Sender<()>) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_inner(rx, init);
@@ -172,10 +174,14 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
     let mut emit_gate = EmitGate::new();
     let mut role = Role::Detached;
     let mut last_leader_seen = Instant::now();
+    // follower 侧累积的未发送夺权意图；发送成功后清空。
+    // 角色转换时按分支处理（Leader 直接消费，Detached 丢弃）。
+    let mut pending_intent = false;
 
     loop {
         // 1) 消费本地播放事件
         let mut changed = false;
+        let mut had_intent = false;
         let mut shutdown = false;
         loop {
             match rx.try_recv() {
@@ -184,12 +190,16 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     shutdown = true;
                     break;
                 }
-                Ok(ev) => changed |= apply_event(
-                    &mut state,
-                    &mut me.playing_since_ms,
-                    &mut me.last_action_ms,
-                    ev,
-                ),
+                Ok(ev) => {
+                    let (c, i) = apply_event(
+                        &mut state,
+                        &mut me.playing_since_ms,
+                        &mut me.last_action_ms,
+                        ev,
+                    );
+                    changed |= c;
+                    had_intent |= i;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     dlog("event channel disconnected (pump exited) → leaving");
@@ -199,8 +209,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
             }
         }
         if shutdown {
-            // 退出前把本地实时状态同步到 me，供 leave 写出正确的交接快照
-            // （Detached 分支会用到 me；Leader 分支的 survivors 已排除自身）。
             let mut me2 = me.clone();
             me2.state = state.clone();
             leave(&mut role, &base, &registry, &me2);
@@ -208,10 +216,12 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         }
         me.last_seen_ms = now_ms();
 
-        // 2) 状态机推进（mem::replace 避免跨轮次的所有权问题）
+        // 2) 状态机推进
         let mut taken = std::mem::replace(&mut role, Role::Detached);
         match &mut taken {
             Role::Detached => {
+                // 新连接状态，丢弃上一次角色遗留的意图
+                pending_intent = false;
                 match election::elect(&base, &identity) {
                     ElectOutcome::Followed(stream) => {
                         let mut fc = FramedConn::new(stream);
@@ -224,6 +234,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                             state: state.clone(),
                             playing_since_ms: me.playing_since_ms,
                             last_action_ms: me.last_action_ms,
+                            intent: false,
                         });
                         dlog("joined existing leader as follower");
                         last_leader_seen = Instant::now();
@@ -231,9 +242,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     }
                     ElectOutcome::Elected(listener) => {
                         dlog("became LEADER");
-                        // me.state 从不更新（apply_event 只写独立的 state），
-                        // upsert / bootstrap 必须用同步过的副本，否则接管后
-                        // 首条聚合会把成员状态当作空、进度闪没 0.5s。
                         let mut me2 = me.clone();
                         me2.state = state.clone();
                         me2.last_seen_ms = now_ms();
@@ -262,25 +270,31 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                 }
             }
             Role::Follower(fc) => {
-                if changed {
-                    let _ = fc.send(&Wire::State {
+                pending_intent |= had_intent;
+                if changed || pending_intent {
+                    let r = fc.send(&Wire::State {
                         state: state.clone(),
                         playing_since_ms: me.playing_since_ms,
                         last_action_ms: me.last_action_ms,
+                        intent: pending_intent,
                     });
+                    if r.is_ok() {
+                        pending_intent = false;
+                    }
                 }
                 match fc.poll() {
                     Ok(Some(Wire::Members { .. })) => {
                         last_leader_seen = Instant::now();
-                        // 心跳 ack 携带完整本地状态：既刷新 leader 侧
-                        // last_seen_ms，又能在成员曾被 prune 后通过 leader
-                        // 的 State 分支（meta 重建）立即自愈。仅回 Pong 无法
-                        // 重建——leader 侧 Pong 分支 find 失败时什么都不做。
-                        let _ = fc.send(&Wire::State {
+                        // 心跳 ack 携带完整本地状态 + 未发送意图
+                        let r = fc.send(&Wire::State {
                             state: state.clone(),
                             playing_since_ms: me.playing_since_ms,
                             last_action_ms: me.last_action_ms,
+                            intent: pending_intent,
                         });
+                        if r.is_ok() {
+                            pending_intent = false;
+                        }
                     }
                     Ok(Some(Wire::Pong { .. })) => {
                         last_leader_seen = Instant::now();
@@ -290,7 +304,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                         let _ = fc.send(&Wire::Pong { ts_ms });
                     }
                     Ok(Some(Wire::Handoff { members })) => {
-                        // 禅让：leader 已 unlink hub.sock，立即接管
                         dlog("received HANDOFF → taking over as LEADER");
                         let _ = fc.send(&Wire::HandoffAck);
                         match election::bind_hub(&base) {
@@ -299,8 +312,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                 for m in members.iter_mut() {
                                     m.last_seen_ms = now_ms();
                                 }
-                                // 同 Elected：upsert 用带实时 state 的副本，
-                                // 避免接管后首条聚合把成员状态当作空。
                                 let mut me2 = me.clone();
                                 me2.state = state.clone();
                                 me2.last_seen_ms = now_ms();
@@ -323,7 +334,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                 taken = Role::Leader(ls);
                             }
                             election::BindResult::AlreadyServed(stream) => {
-                                // 有别的成员抢先接管 → 变 follower
                                 let mut nfc = FramedConn::new(stream);
                                 let _ = nfc.send(&Wire::Hello {
                                     pid: me.pid,
@@ -334,6 +344,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                     state: state.clone(),
                                     playing_since_ms: me.playing_since_ms,
                                     last_action_ms: me.last_action_ms,
+                                    intent: false,
                                 });
                                 last_leader_seen = Instant::now();
                                 taken = Role::Follower(nfc);
@@ -351,7 +362,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                         taken = Role::Detached;
                     }
                 }
-                // 心跳看门狗：超过 4s 无 leader 消息 → 再选举
                 if let Role::Follower(_) = taken {
                     if last_leader_seen.elapsed() > Duration::from_millis(election::STALE_MEMBER_MS) {
                         dlog("leader heartbeat timeout → re-election");
@@ -360,6 +370,11 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                 }
             }
             Role::Leader(ls) => {
+                // 本地夺权事件（或 follower 遗留下来的未发送意图）→ 锁定 primary
+                if had_intent || pending_intent {
+                    ls.aggregator.on_intent(&me.desktop, me.pid);
+                    pending_intent = false;
+                }
                 if changed {
                     let mut me2 = me.clone();
                     me2.state = state.clone();
@@ -388,8 +403,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         }
         role = taken;
 
-        // 3) 仅 LEADER 聚合并上报（粘性 primary + EmitGate 单层去重/限速；
-        //    primary 切换绕过节流立即发送）
+        // 3) 仅 LEADER 聚合并上报
         if let Role::Leader(ls) = &mut role {
             let LeaderState { aggregator, members, .. } = ls;
             let groups = group_by_desktop(members.as_slice());
@@ -403,7 +417,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                             desktop, u.progress, u.progress_visible, u.primary_pid
                         ));
                     }
-                    // 发送失败不 confirm，下一轮自动重试
                 }
             }
         }
@@ -416,27 +429,29 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
 // 本地状态
 // ---------------------------------------------------------------------------
 
-/// 将播放事件合并进本地状态，返回是否发生变化。
+/// 将播放事件合并进本地状态。
+/// 返回 `(changed, intent)`：
+/// - `changed`：状态是否变化（用于触发上报 / 广播）；
+/// - `intent`：是否为夺权事件（`FileLoaded` / `Paused(false)` /
+///   `Seeking(true)` / `Fullscreen(true)`）。
 fn apply_event(
     state: &mut PlayerState,
     playing_since: &mut Option<u64>,
     last_action: &mut u64,
     ev: PlayerEvent,
-) -> bool {
+) -> (bool, bool) {
     match ev {
         PlayerEvent::Position(p) => match p {
             Some(v) => {
                 if state.pos != Some(v) {
                     state.pos = Some(v);
-                    true
+                    (true, false)
                 } else {
-                    false
+                    (false, false)
                 }
             }
-            // SEEK 期间 time-pos 会短暂不可用（data 为空）。保留上次有效值，
-            // 避免多实例聚合时该实例的 ratio 瞬间消失、进度回落到其他实例。
-            // 真正的失效（idle / 停止）由 Idle 事件负责清除 pos。
-            None => false,
+            // SEEK 期间 time-pos 短暂不可用：保留上次有效值。
+            None => (false, false),
         },
         PlayerEvent::Duration(d) => match d {
             Some(v) => {
@@ -445,46 +460,65 @@ fn apply_event(
                 if changed {
                     *last_action = now_ms();
                 }
-                changed
+                // Duration 变化**不是**夺权事件：切歌意图由 FileLoaded 表达。
+                (changed, false)
             }
-            // SEEK 期间 duration 短暂不可用：保留上次有效值，避免 ratio 瞬间失效、
-            // primary 掉进 fallback。真正的失效（idle / 停止）由 Idle 事件清空。
-            None => false,
+            None => (false, false),
         },
-        PlayerEvent::Paused(None) => false,
+        PlayerEvent::Paused(None) => (false, false),
         PlayerEvent::Paused(p) => {
             let changed = state.paused != p;
             state.paused = p;
+            let mut intent = false;
             match p {
                 Some(false) => {
                     if playing_since.is_none() {
                         *playing_since = Some(now_ms());
                         *last_action = now_ms();
+                        // resume 是夺权事件（用户明确要继续看/听）
+                        intent = true;
                     }
                 }
                 Some(true) => {
                     *playing_since = None;
-                    // 暂停同样是用户操作：last_action 是聚合选 primary 的
-                    // 首要判据，不刷新会导致"最后暂停的实例"永远拿不到 primary。
-                    // changed 守卫防 mpv 重复的 paused=true 无谓冲刷。
                     if changed {
                         *last_action = now_ms();
                     }
+                    // 暂停是**非夺权**事件（用户可能正在退场）
                 }
                 None => {}
             }
-            changed
+            (changed, intent)
         }
         PlayerEvent::Seeking(s) => {
             let was = state.seeking.unwrap_or(false);
             state.seeking = Some(s);
-            if was != s {
-                // SEEK 开始与完成都视为用户操作：刷新 last_action，
-                // 配合 aggregate 中 last_action 主导的 primary 排序，
-                // 确保 primary 在 SEEK 全程稳定在本实例上。
+            let changed = was != s;
+            if changed {
                 *last_action = now_ms();
             }
-            was != s
+            // 开始拖拽是夺权事件；松手不是
+            (changed, changed && s)
+        }
+        PlayerEvent::FileLoaded => {
+            *last_action = now_ms();
+            // 启动 / 切歌总是夺权事件
+            (true, true)
+        }
+        PlayerEvent::Fullscreen(f) => {
+            let changed = state.fullscreen != f;
+            state.fullscreen = f;
+            if changed {
+                *last_action = now_ms();
+            }
+            // 进入全屏夺权；退出全屏不夺权
+            (changed, changed && f)
+        }
+        PlayerEvent::Focused(f) => {
+            let changed = state.focused != f;
+            state.focused = f;
+            // 焦点变化不是夺权事件（仅用于兜底排序）
+            (changed, false)
         }
         PlayerEvent::Idle(i) => {
             let mut changed = state.idle != Some(i);
@@ -498,9 +532,9 @@ fn apply_event(
                 }
                 *playing_since = None;
             }
-            changed
+            (changed, false)
         }
-        PlayerEvent::Shutdown => false,
+        PlayerEvent::Shutdown => (false, false),
     }
 }
 
@@ -533,6 +567,9 @@ impl LeaderState {
     /// 轮询所有连接；返回成员表是否有变化。
     fn poll_conns(&mut self) -> bool {
         let mut changed = false;
+        // 本轮收到的夺权意图，循环结束后统一应用到 aggregator
+        // （避免在 `self.conns.iter_mut()` 借用期间再借用 `self.aggregator`）。
+        let mut intents: Vec<(String, u32)> = Vec::new();
 
         // 待握手连接：等 Hello
         let mut keep = Vec::new();
@@ -553,7 +590,7 @@ impl LeaderState {
                             state: PlayerState::default(),
                             playing_since_ms: None,
                             last_seen_ms: now_ms(),
-                            last_action_ms: now_ms(), // 避免 0 值排最后
+                            last_action_ms: now_ms(),
                         });
                     }
                     self.conns.insert(pid, pc);
@@ -571,7 +608,7 @@ impl LeaderState {
         for (pid, fc) in self.conns.iter_mut() {
             loop {
                 match fc.poll() {
-                    Ok(Some(Wire::State { state, playing_since_ms, last_action_ms })) => {
+                    Ok(Some(Wire::State { state, playing_since_ms, last_action_ms, intent })) => {
                         if let Some(m) = self.members.iter_mut().find(|m| m.pid == *pid) {
                             if m.state != state
                                 || m.playing_since_ms != playing_since_ms
@@ -583,10 +620,15 @@ impl LeaderState {
                                 changed = true;
                             }
                             m.last_seen_ms = now_ms();
+                            if intent {
+                                intents.push((m.desktop.clone(), *pid));
+                            }
                         } else if let Some((start_ms, desktop)) = self.meta.get(pid).cloned() {
-                            // 曾被 prune：心跳（现为 State 形式）到达即重建，
-                            // 无需等待下一次真实状态变化。meta 为空时丢弃。
+                            // 曾被 prune：心跳到达即重建
                             dlog(format!("re-admit pruned member pid={pid}"));
+                            if intent {
+                                intents.push((desktop.clone(), *pid));
+                            }
                             self.members.push(Member {
                                 pid: *pid,
                                 start_ms,
@@ -606,14 +648,11 @@ impl LeaderState {
                         }
                     }
                     Ok(Some(Wire::Pong { .. })) => {
-                        // 兼容分支：正常流程已改用 State 作为心跳 ack，
-                        // 此分支仅在旧 follower 或将来恢复 Ping/Pong 时命中。
                         if let Some(m) = self.members.iter_mut().find(|m| m.pid == *pid) {
                             m.last_seen_ms = now_ms();
                         }
                     }
                     Ok(Some(Wire::Goodbye { pid })) => {
-                        // 放入 dead 列表统一处理，避免在迭代 conns 时修改它
                         if !dead.contains(&pid) {
                             dead.push(pid);
                         }
@@ -633,6 +672,11 @@ impl LeaderState {
             self.conns.remove(&pid);
             self.members.retain(|m| m.pid != pid);
             changed = true;
+        }
+
+        // 应用本轮收集到的夺权意图
+        for (desktop, pid) in intents {
+            self.aggregator.on_intent(&desktop, pid);
         }
         changed
     }
@@ -668,7 +712,7 @@ fn bootstrap_members(registry: &Registry, me: &Member) -> Vec<Member> {
             if m.pid == me.pid {
                 continue;
             }
-            m.last_seen_ms = now_ms(); // 先视作存活，心跳/剔除机制会收敛
+            m.last_seen_ms = now_ms();
             members.push(m.clone());
         }
     }
@@ -686,10 +730,6 @@ fn renew_lease(registry: &Registry, identity: &Identity) {
 fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
     match role {
         Role::Leader(ls) => {
-            // 即将退出的 leader 自身不应出现在交接快照 / Handoff 消息中。
-            // 否则继任者会在 prune_stale 的 4s 宽限期内把它当作存活成员；
-            // 若它的 last_action_ms 最大（刚被 SEEK 过），会被选为 primary，
-            // launcher 继续显示已退出实例的进度，直到 prune 后才跳变。
             let survivors: Vec<Member> = ls
                 .members
                 .iter()
@@ -717,7 +757,6 @@ fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
                 dlog("no living member to hand off to");
             }
             ls.broadcast(&Wire::Goodbye { pid: me.pid });
-            // 注意：此处绝不能再 unlink hub.sock —— 继任者已绑好新 socket。
             dlog("leader left cleanly");
         }
         Role::Follower(fc) => {
@@ -725,7 +764,6 @@ fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
             dlog("follower left cleanly");
         }
         Role::Detached => {
-            // 无网络角色，仅快照供未来实例参考
             write_handoff(registry, vec![me.clone()]);
         }
     }
@@ -737,61 +775,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seek_completion_refreshes_last_action() {
+    fn seek_start_is_intent_seek_end_is_not() {
         let mut st = PlayerState::default();
         let mut since = None;
         let mut action = 0u64;
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
+
+        let (c, i) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
+        assert!(c);
+        assert!(i, "Seeking(true) 应是夺权事件");
         let t0 = action;
+
         std::thread::sleep(Duration::from_millis(5));
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(false));
+        let (c2, i2) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(false));
+        assert!(c2);
+        assert!(!i2, "Seeking(false) 不应是夺权事件");
         assert!(action > t0);
-        assert_eq!(st.seeking, Some(false));
     }
 
     #[test]
-    fn resume_refreshes_last_action_only_on_transition() {
+    fn resume_is_intent_pause_is_not() {
         let mut st = PlayerState::default();
         let mut since = None;
         let mut action = 0u64;
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(true)));
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
-        let after_resume = action;
-        assert!(after_resume > 0);
-        std::thread::sleep(Duration::from_millis(5));
-        // 重复的 paused=false 不应刷新
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
-        assert_eq!(action, after_resume);
+
+        let (_, i_resume) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
+        assert!(i_resume, "resume 应是夺权事件");
+
+        let (_, i_pause) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(true)));
+        assert!(!i_pause, "暂停不应是夺权事件");
     }
 
     #[test]
-    fn pause_refreshes_last_action_only_on_transition() {
+    fn file_loaded_is_intent() {
         let mut st = PlayerState::default();
         let mut since = None;
         let mut action = 0u64;
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
-        let t0 = action;
-        std::thread::sleep(Duration::from_millis(5));
-        // 真实暂停：应刷新
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(true)));
-        let after_pause = action;
-        assert!(after_pause > t0);
-        std::thread::sleep(Duration::from_millis(5));
-        // 重复的暂停事件：不应刷新（防 mpv 重复事件冲刷 last_action）
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(true)));
-        assert_eq!(action, after_pause);
+        let (c, i) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::FileLoaded);
+        assert!(c);
+        assert!(i);
+        assert!(action > 0);
     }
 
     #[test]
-    fn duration_change_refreshes_last_action() {
+    fn fullscreen_enter_is_intent_exit_is_not() {
         let mut st = PlayerState::default();
         let mut since = None;
         let mut action = 0u64;
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(100.0)));
-        let t0 = action;
-        std::thread::sleep(Duration::from_millis(5));
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(200.0)));
-        assert!(action > t0);
+
+        let (_, i_enter) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Fullscreen(true));
+        assert!(i_enter, "进入全屏应是夺权事件");
+
+        let (_, i_exit) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Fullscreen(false));
+        assert!(!i_exit, "退出全屏不应是夺权事件");
+    }
+
+    #[test]
+    fn focused_is_never_intent() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+
+        let (c, i) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Focused(true));
+        assert!(c);
+        assert!(!i, "Focused 变化不应是夺权事件");
+        assert_eq!(st.focused, true);
+
+        let (_, i2) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Focused(false));
+        assert!(!i2);
+        assert_eq!(st.focused, false);
+    }
+
+    #[test]
+    fn duration_change_is_not_intent() {
+        // 切歌意图由 FileLoaded 表达，Duration 变化不得夺权
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        let (c, i) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(200.0)));
+        assert!(c);
+        assert!(!i);
+    }
+
+    #[test]
+    fn repeated_seeking_true_does_not_re_intent() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        let (_, i1) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
+        assert!(i1);
+        let (_, i2) = apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
+        assert!(!i2, "重复的 Seeking(true) 不应重复夺权");
     }
 
     #[test]
@@ -801,7 +874,6 @@ mod tests {
         let mut action = 0u64;
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(100.0)));
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(None));
-        // SEEK 期间 duration 短暂不可用不得清空，否则 ratio 瞬间失效
         assert_eq!(st.duration, Some(100.0));
     }
 
@@ -812,42 +884,18 @@ mod tests {
         let mut action = 0u64;
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Position(Some(42.0)));
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Position(None));
-        // SEEK 间隙不得清空 pos，否则多实例聚合会回落到其他实例
         assert_eq!(st.pos, Some(42.0));
     }
 
     #[test]
-    fn seek_start_refreshes_last_action() {
-        let mut st = PlayerState::default();
-        let mut since = None;
-        let mut action = 0u64;
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(false));
-        let t0 = action;
-        std::thread::sleep(Duration::from_millis(5));
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
-        // SEEK 一开始就刷新 last_action
-        assert!(action > t0);
-    }
-
-    #[test]
-    fn idle_still_clears_position() {
-        // 回归：保留 pos 不等于永不清理——idle 时仍必须清空
+    fn idle_still_clears_position_and_duration() {
         let mut st = PlayerState::default();
         let mut since = None;
         let mut action = 0u64;
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Position(Some(42.0)));
-        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Idle(true));
-        assert_eq!(st.pos, None);
-    }
-
-    #[test]
-    fn idle_still_clears_duration() {
-        let mut st = PlayerState::default();
-        let mut since = None;
-        let mut action = 0u64;
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(100.0)));
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Idle(true));
-        // 保留 duration 不等于永不清理：idle 时仍必须清空
+        assert_eq!(st.pos, None);
         assert_eq!(st.duration, None);
     }
 
@@ -858,11 +906,9 @@ mod tests {
         assert!(g.propose("d", &a));
         g.confirm("d", a.clone());
 
-        // 立即切换到 primary=2：必须绕过 500ms 节流，立即发送
         let b = LauncherUpdate { progress: 0.3, progress_visible: true, has_playing: true, primary_pid: 2 };
         assert!(g.propose("d", &b), "primary 切换应绕过节流");
 
-        // 同 primary 的微变仍受节流
         g.confirm("d", b.clone());
         let b2 = LauncherUpdate { progress: 0.31, progress_visible: true, has_playing: true, primary_pid: 2 };
         assert!(!g.propose("d", &b2), "同 primary 的微变应被节流");

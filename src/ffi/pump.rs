@@ -2,6 +2,18 @@
 //!
 //! 本模块把 FFI 世界（原始指针 / mpv_handle*）的全部操作收拢于此，
 //! 对外只产出 owned 的 [`PlayerEvent`]（定义在 core，避免反向依赖）。
+//!
+//! ## 夺权事件来源
+//!
+//! core 侧的事件驱动仲裁需要以下夺权事件，全部由本模块产生：
+//! - `FileLoaded`：`MPV_EVENT_FILE_LOADED`（启动 / 切歌）；
+//! - `Paused(false)`：`pause` 属性变为 false（resume）；
+//! - `Seeking(true)`：`seeking` 属性变为 true（开始拖拽）；
+//! - `Fullscreen(true)`：`fullscreen` 属性变为 true（进入全屏）。
+//!
+//! `focused` 属性只用于兜底排序，不产生夺权语义；在部分 VO（SDL、终端）
+//! 上可能不可用，`mpv_observe_property` 失败时静默忽略即可——缺失该属性
+//! 不影响正确性，仅少一个 tie-breaker。
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
@@ -30,6 +42,10 @@ pub(crate) fn run(
         observe(handle, "pause", bindings::MPV_FORMAT_FLAG);
         observe(handle, "idle-active", bindings::MPV_FORMAT_FLAG);
         observe(handle, "seeking", bindings::MPV_FORMAT_FLAG);
+        // 进入全屏是夺权事件；退出全屏仅刷新 last_action。
+        observe(handle, "fullscreen", bindings::MPV_FORMAT_FLAG);
+        // 焦点仅用于兜底排序；部分 VO 不支持，observe 失败可忽略。
+        observe(handle, "focused", bindings::MPV_FORMAT_FLAG);
     }
 
     loop {
@@ -54,6 +70,13 @@ pub(crate) fn run(
                     }
                 }
             }
+            bindings::MPV_EVENT_FILE_LOADED => {
+                // 新文件已加载并开始播放：夺权事件（启动 / 切歌）。
+                // data 恒为 null，无需读取。
+                if tx.send(PlayerEvent::FileLoaded).is_err() {
+                    break;
+                }
+            }
             bindings::MPV_EVENT_SHUTDOWN => {
                 let _ = tx.send(PlayerEvent::Shutdown);
                 break; // 此后不得再触碰 handle
@@ -68,7 +91,8 @@ pub(crate) fn run(
 
 unsafe fn observe(handle: *mut mpv_handle, name: &str, format: c_int) {
     if let Ok(cname) = CString::new(name) {
-        bindings::mpv_observe_property(handle, 0, cname.as_ptr(), format);
+        // 返回值为错误码；不支持该属性的 VO 会失败，静默忽略即可。
+        let _ = bindings::mpv_observe_property(handle, 0, cname.as_ptr(), format);
     }
 }
 
@@ -90,22 +114,36 @@ unsafe fn read_property(
         }
         ("duration", _) => PlayerEvent::Duration(None),
         ("pause", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
-            let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
+            let v = unsafe { *(prop.data as *const c_int) };
             PlayerEvent::Paused(Some(v != 0))
         }
         ("pause", _) => PlayerEvent::Paused(None),
         ("idle-active", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
-            let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
+            let v = unsafe { *(prop.data as *const c_int) };
             PlayerEvent::Idle(v != 0)
         }
         // seeking 的 data 为 null 表示"属性暂不可用"（seek 进行中会周期性出现），
         // 不能据此伪造 Seeking(false)，否则 seeking 状态抖动、primary 会切走。
         // 直接忽略该事件，保持上一次 seeking 状态。
         ("seeking", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
-            let v = unsafe { *(prop.data as *const std::os::raw::c_int) };
+            let v = unsafe { *(prop.data as *const c_int) };
             PlayerEvent::Seeking(v != 0)
         }
         ("seeking", _) => return None,
+        // fullscreen data 为 null 表示暂不可用：保持上次值，不伪造 false
+        // （否则会在全屏切换期间产生一次多余的 Fullscreen(false)，
+        //  虽非夺权事件，但会刷新 last_action 并触发无谓上报）。
+        ("fullscreen", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
+            let v = unsafe { *(prop.data as *const c_int) };
+            PlayerEvent::Fullscreen(v != 0)
+        }
+        ("fullscreen", _) => return None,
+        // focused 同上：不可用时保持上次值。
+        ("focused", bindings::MPV_FORMAT_FLAG) if !prop.data.is_null() => {
+            let v = unsafe { *(prop.data as *const c_int) };
+            PlayerEvent::Focused(v != 0)
+        }
+        ("focused", _) => return None,
         _ => return None,
     };
     Some((name, ev))
