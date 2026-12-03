@@ -20,11 +20,16 @@ MPV C 插件（Rust 实现）：把播放进度上报给桌面 launcher（Unity 
   - **再选举**：leader 崩溃（如 `kill -9`）后，follower 在心跳超时（≤4s）内
     通过 flock 串行化的候选流程重新选举，租约 + 唯一 socket 双重防脑裂。
 - **聚合规则**：
-  - 有实例在播放 → 进度取 primary，判据为 `(seeking, last_action_ms,
-    playing_since_ms, pid)` 降序 —— "用户最近操作过的那个"（SEEK 开始/完成、
-    暂停→播放、切歌都会刷新 last_action_ms）；
-  - 全部暂停 → 只要有合法 progress（pos + duration）`progress-visible` 保持 true；
+  - 有实例在播放 → 进度取 primary，判据为 `(last_action_ms, seeking,
+    playing_since_ms, pid)` 降序 —— "用户最后操作过的正在播放实例"
+    （SEEK 开始/完成、暂停→播放、播放→暂停、切歌都会刷新 last_action_ms；
+    seeking 仅作同刻平局键）；
+  - 全部暂停 → primary = 非 idle 候选中 `last_action_ms` 最大者（即最后
+    操作过的实例），只要有合法 progress（pos + duration）`progress-visible`
+    保持 true；
   - 全部空闲 → 隐藏进度；
+  - **粘性 primary**：最后操作过的实例在 1.5s 内强制为 primary，且不会跨
+    类别强制（有播放时粘性不落到已暂停实例上）；
   - **SEEK 间隙兜底**：SEEK 期间 `time-pos`/`duration` 短暂不可用时，用上次有效
     值顶住（≤3s），进度条不闪没；`seeking→false` 后自动跳到新位置。
 - **按 desktop 分组**：成员可各自声明不同的 desktop 文件名，分组独立上报。
@@ -75,7 +80,7 @@ $XDG_RUNTIME_DIR/mpv-le/          # 回退：/tmp/mpv-le-<uid>/（0700）
 make dist    # 等价于 cargo build --release 后复制到 dist/launcher_entry.so
 cp dist/launcher_entry.so ~/.config/mpv/scripts/launcher_entry.so
 # 或一步到位：
-make install
+make install # 目标已存在时会询问是否覆盖（非交互环境下会拒绝覆盖并报错）
 ```
 
 其他日常指令：`make build`（debug 构建）、`make test`（单元测试）、

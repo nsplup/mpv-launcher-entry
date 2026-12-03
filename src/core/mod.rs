@@ -75,6 +75,7 @@ struct LeaderState {
     conns: HashMap<u32, FramedConn>,
     pending: Vec<FramedConn>,
     members: Vec<Member>,
+    /// pid → (start_ms, desktop)：成员被 prune 后重建所需的身份信息。
     meta: HashMap<u32, (u64, String)>,
     /// SEEK 间隙兜底（随任期创建，易主自动重置）。
     aggregator: Aggregator,
@@ -198,7 +199,11 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
             }
         }
         if shutdown {
-            leave(&mut role, &base, &registry, &me);
+            // 退出前把本地实时状态同步到 me，供 leave 写出正确的交接快照
+            // （Detached 分支会用到 me；Leader 分支的 survivors 已排除自身）。
+            let mut me2 = me.clone();
+            me2.state = state.clone();
+            leave(&mut role, &base, &registry, &me2);
             return;
         }
         me.last_seen_ms = now_ms();
@@ -226,7 +231,13 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     }
                     ElectOutcome::Elected(listener) => {
                         dlog("became LEADER");
-                        let members = bootstrap_members(&registry, &me);
+                        // me.state 从不更新（apply_event 只写独立的 state），
+                        // upsert / bootstrap 必须用同步过的副本，否则接管后
+                        // 首条聚合会把成员状态当作空、进度闪没 0.5s。
+                        let mut me2 = me.clone();
+                        me2.state = state.clone();
+                        me2.last_seen_ms = now_ms();
+                        let members = bootstrap_members(&registry, &me2);
                         let meta: HashMap<u32, (u64, String)> = members
                             .iter()
                             .map(|m| (m.pid, (m.start_ms, m.desktop.clone())))
@@ -242,7 +253,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                             last_lease: Instant::now(),
                         };
                         renew_lease(&registry, &identity);
-                        ls.upsert_self(&me);
+                        ls.upsert_self(&me2);
                         taken = Role::Leader(ls);
                     }
                     ElectOutcome::Failed => {
@@ -261,10 +272,15 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                 match fc.poll() {
                     Ok(Some(Wire::Members { .. })) => {
                         last_leader_seen = Instant::now();
-                        // 心跳 ack：让 leader 刷新本成员 last_seen_ms。
-                        // 否则 follower 状态静止（无 State 变化）时会被 leader 误判失活而 prune，
-                        // 之后其 State 因 members 里找不到对应项而被静默丢弃，永久失联。
-                        let _ = fc.send(&Wire::Pong { ts_ms: now_ms() });
+                        // 心跳 ack 携带完整本地状态：既刷新 leader 侧
+                        // last_seen_ms，又能在成员曾被 prune 后通过 leader
+                        // 的 State 分支（meta 重建）立即自愈。仅回 Pong 无法
+                        // 重建——leader 侧 Pong 分支 find 失败时什么都不做。
+                        let _ = fc.send(&Wire::State {
+                            state: state.clone(),
+                            playing_since_ms: me.playing_since_ms,
+                            last_action_ms: me.last_action_ms,
+                        });
                     }
                     Ok(Some(Wire::Pong { .. })) => {
                         last_leader_seen = Instant::now();
@@ -283,6 +299,11 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                 for m in members.iter_mut() {
                                     m.last_seen_ms = now_ms();
                                 }
+                                // 同 Elected：upsert 用带实时 state 的副本，
+                                // 避免接管后首条聚合把成员状态当作空。
+                                let mut me2 = me.clone();
+                                me2.state = state.clone();
+                                me2.last_seen_ms = now_ms();
                                 let meta: HashMap<u32, (u64, String)> = members
                                     .iter()
                                     .map(|m| (m.pid, (m.start_ms, m.desktop.clone())))
@@ -298,7 +319,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                     last_lease: Instant::now(),
                                 };
                                 renew_lease(&registry, &identity);
-                                ls.upsert_self(&me);
+                                ls.upsert_self(&me2);
                                 taken = Role::Leader(ls);
                             }
                             election::BindResult::AlreadyServed(stream) => {
@@ -342,7 +363,6 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                 if changed {
                     let mut me2 = me.clone();
                     me2.state = state.clone();
-                    me2.playing_since_ms = me.playing_since_ms;
                     me2.last_seen_ms = now_ms();
                     ls.upsert_self(&me2);
                 }
@@ -439,6 +459,9 @@ fn apply_event(
                 }
                 Some(true) => {
                     *playing_since = None;
+                    // 暂停同样是用户操作：last_action 是聚合选 primary 的
+                    // 首要判据，不刷新会导致"最后暂停的实例"永远拿不到 primary。
+                    // changed 守卫防 mpv 重复的 paused=true 无谓冲刷。
                     if changed {
                         *last_action = now_ms();
                     }
@@ -452,8 +475,8 @@ fn apply_event(
             state.seeking = Some(s);
             if was != s {
                 // SEEK 开始与完成都视为用户操作：刷新 last_action，
-                // 配合 aggregate 的 seeking 优先判据，确保 primary 在 SEEK
-                // 全程稳定在本实例上。
+                // 配合 aggregate 中 last_action 主导的 primary 排序，
+                // 确保 primary 在 SEEK 全程稳定在本实例上。
                 *last_action = now_ms();
             }
             was != s
@@ -556,6 +579,8 @@ impl LeaderState {
                             }
                             m.last_seen_ms = now_ms();
                         } else if let Some((start_ms, desktop)) = self.meta.get(pid).cloned() {
+                            // 曾被 prune：心跳（现为 State 形式）到达即重建，
+                            // 无需等待下一次真实状态变化。meta 为空时丢弃。
                             dlog(format!("re-admit pruned member pid={pid}"));
                             self.members.push(Member {
                                 pid: *pid,
@@ -576,7 +601,8 @@ impl LeaderState {
                         }
                     }
                     Ok(Some(Wire::Pong { .. })) => {
-                        // follower 对 Members 心跳的 ack：证明存活，刷新时间戳
+                        // 兼容分支：正常流程已改用 State 作为心跳 ack，
+                        // 此分支仅在旧 follower 或将来恢复 Ping/Pong 时命中。
                         if let Some(m) = self.members.iter_mut().find(|m| m.pid == *pid) {
                             m.last_seen_ms = now_ms();
                         }
@@ -654,7 +680,7 @@ fn renew_lease(registry: &Registry, identity: &Identity) {
 
 fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
     match role {
-                Role::Leader(ls) => {
+        Role::Leader(ls) => {
             // 即将退出的 leader 自身不应出现在交接快照 / Handoff 消息中。
             // 否则继任者会在 prune_stale 的 4s 宽限期内把它当作存活成员；
             // 若它的 last_action_ms 最大（刚被 SEEK 过），会被选为 primary，
@@ -783,7 +809,7 @@ mod tests {
         let t0 = action;
         std::thread::sleep(Duration::from_millis(5));
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Seeking(true));
-        // SEEK 一开始就刷新 last_action（原来只在完成时刷新）
+        // SEEK 一开始就刷新 last_action
         assert!(action > t0);
     }
 
@@ -797,6 +823,7 @@ mod tests {
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Idle(true));
         assert_eq!(st.pos, None);
     }
+
     #[test]
     fn emit_gate_bypasses_throttle_on_primary_switch() {
         let mut g = EmitGate::new();

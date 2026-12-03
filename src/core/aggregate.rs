@@ -3,13 +3,16 @@
 //! 规则：
 //! - 按 desktop 文件名分组，每组独立上报一条信号；
 //! - 组内**有实例在播放**：primary = 播放实例中 `last_action_ms` 最大者
-//!   （即"最后操作过的正在播放实例"）；
+//!   （即"最后操作过的正在播放实例"）；`seeking` 仅作同刻平局键；
 //! - 组内**全部暂停/空闲**：primary = 非 idle 候选中 `last_action_ms` 最大者；
 //!   SEEK 中的实例即使 pos 暂不可用也不排除；
+//! - SEEK 间隙 ratio 短暂不可用：由 [`Aggregator`] 用上次有效值兜底（≤3s）。
 //!
 //! 多实例稳定性（关键）：
 //! - [`Aggregator`] 维护**粘性 primary**：用户最近操作过的实例在 1.5s 内
 //!   强制为 primary，消除跨进程 IPC 延迟窗口内 primary 抖到别人身上的问题；
+//!   粘性 primary 只在**当前类别**（播放 / 候选）内生效：有播放实例时不会
+//!   被强行拉到暂停实例上；
 //! - [`LauncherUpdate::primary_pid`] 为内部字段（不进 DBus），供 core 侧
 //!   EmitGate 在 primary 切换时绕过节流立即下发。
 //!
@@ -44,11 +47,13 @@ fn ratio(m: &Member) -> Option<f64> {
     }
 }
 
+/// 纯函数聚合（无粘性）。`forced` 为粘性 primary 时优先使用。
 fn aggregate_with_primary(group: &[&Member], forced: Option<u32>) -> LauncherUpdate {
     let has_playing = group.iter().any(|m| m.state.playing());
 
     // 粘性 primary：仅当该成员仍属于"当前类别"时才生效，避免把 primary
-    // 拉回已暂停的实例（有播放时以播放实例为准）。
+    // 拉回已暂停的实例（有播放时以播放实例为准），也避免无播放时把候选
+    // 强行指为暂停的他人。
     if let Some(pid) = forced {
         if let Some(m) = group
             .iter()
@@ -186,6 +191,7 @@ impl Aggregator {
         }
     }
 
+    /// 结合粘性 primary + SEEK 间隙兜底，对一组成员产出最终 LauncherUpdate。
     pub fn apply(&mut self, desktop: &str, group: &[&Member]) -> LauncherUpdate {
         let has_playing = group.iter().any(|m| m.state.playing());
 
@@ -354,9 +360,9 @@ mod tests {
     fn last_paused_instance_wins_when_all_paused() {
         // A、B 均暂停；B 最后暂停（last_action 最大）→ primary = B
         let mut a = member(1, true, 20.0, 100.0, 5);
-        a.last_action_ms = 100; // A 之前被 SEEK 过
+        a.last_action_ms = 100;
         let mut b = member(2, true, 60.0, 100.0, 9);
-        b.last_action_ms = 200; // B 最后暂停
+        b.last_action_ms = 200;
         let u = aggregate(&[&a, &b]);
         assert!(!u.has_playing);
         assert_eq!(u.primary_pid, 2);
@@ -382,7 +388,7 @@ mod tests {
         b.last_action_ms = 50;
         let u = aggregate(&[&a, &b]);
         assert!(!u.has_playing);
-        // a（SEEK 中、pos 暂不可用）必须是候选胜出者，而不是回落到 b
+        // a（SEEK 中、pos 暂不可用）必须是候选胜出者
         assert_eq!(u.primary_pid, 1);
         // a 的 ratio 不可用：纯聚合下 visible=false、progress=0.0
         assert!(!u.progress_visible);
@@ -444,7 +450,7 @@ mod tests {
         // B 的 last_seen 更新（非用户操作，last_action 不变）
         let mut a2 = a.clone();
         a2.last_action_ms = 200;
-        a2.state.seeking = Some(true); // 本轮的 seeking 也尚未抵达
+        a2.state.seeking = Some(true);
         a2.state.seeking = Some(false);
         let mut b2 = b.clone();
         b2.last_seen_ms = now();
