@@ -438,14 +438,19 @@ fn apply_event(
             // 真正的失效（idle / 停止）由 Idle 事件负责清除 pos。
             None => false,
         },
-        PlayerEvent::Duration(d) => {
-            let changed = state.duration != d;
-            state.duration = d;
-            if changed {
-                *last_action = now_ms(); // 切歌大致会经过 duration 变化
+        PlayerEvent::Duration(d) => match d {
+            Some(v) => {
+                let changed = state.duration != Some(v);
+                state.duration = Some(v);
+                if changed {
+                    *last_action = now_ms();
+                }
+                changed
             }
-            changed
-        }
+            // SEEK 期间 duration 短暂不可用：保留上次有效值，避免 ratio 瞬间失效、
+            // primary 掉进 fallback。真正的失效（idle / 停止）由 Idle 事件清空。
+            None => false,
+        },
         PlayerEvent::Paused(None) => false,
         PlayerEvent::Paused(p) => {
             let changed = state.paused != p;
@@ -790,6 +795,17 @@ mod tests {
     }
 
     #[test]
+    fn duration_none_keeps_last_known_value() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(100.0)));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(None));
+        // SEEK 期间 duration 短暂不可用不得清空，否则 ratio 瞬间失效
+        assert_eq!(st.duration, Some(100.0));
+    }
+
+    #[test]
     fn position_none_keeps_last_known_value() {
         let mut st = PlayerState::default();
         let mut since = None;
@@ -822,6 +838,17 @@ mod tests {
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Position(Some(42.0)));
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Idle(true));
         assert_eq!(st.pos, None);
+    }
+
+    #[test]
+    fn idle_still_clears_duration() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Duration(Some(100.0)));
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Idle(true));
+        // 保留 duration 不等于永不清理：idle 时仍必须清空
+        assert_eq!(st.duration, None);
     }
 
     #[test]
