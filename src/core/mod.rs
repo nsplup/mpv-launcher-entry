@@ -414,7 +414,6 @@ fn apply_event(
             state.paused = p;
             match p {
                 Some(false) => {
-                    // 仅"暂停→播放"的切换刷新，重复事件不刷
                     if playing_since.is_none() {
                         *playing_since = Some(now_ms());
                         *last_action = now_ms();
@@ -422,6 +421,9 @@ fn apply_event(
                 }
                 Some(true) => {
                     *playing_since = None;
+                    if changed {
+                        *last_action = now_ms();
+                    }
                 }
                 None => {}
             }
@@ -692,6 +694,24 @@ mod tests {
         // 重复的 paused=false 不应刷新
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
         assert_eq!(action, after_resume);
+    }
+    
+    #[test]
+    fn pause_refreshes_last_action_only_on_transition() {
+        let mut st = PlayerState::default();
+        let mut since = None;
+        let mut action = 0u64;
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
+        let t0 = action;
+        std::thread::sleep(Duration::from_millis(5));
+        // 真实暂停：应刷新
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(true)));
+        let after_pause = action;
+        assert!(after_pause > t0);
+        std::thread::sleep(Duration::from_millis(5));
+        // 重复的暂停事件：不应刷新（防 mpv 重复事件冲刷 last_action）
+        apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(true)));
+        assert_eq!(action, after_pause);
     }
 
     #[test]

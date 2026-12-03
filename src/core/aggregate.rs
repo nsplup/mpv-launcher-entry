@@ -2,11 +2,10 @@
 //!
 //! 规则：
 //! - 按 desktop 文件名分组，每组独立上报一条信号；
-//! - 组内**有实例在播放**：进度取 primary —— 判据 `(seeking, last_action_ms,
-//!   playing_since_ms, pid)` 降序；
-//! - 组内**全部暂停/空闲**：取"用户最近操作过"且仍有合法 pos 的候选；SEEK
-//!   中的实例即使 pos 暂不可用也不排除；
-//! - SEEK 间隙 ratio 短暂不可用：由 [`Aggregator`] 用上次有效值兜底（≤3s）。
+//! - 组内**有实例在播放**：primary = 播放实例中 `last_action_ms` 最大者
+//!   （即"最后操作过的正在播放实例"）；
+//! - 组内**全部暂停/空闲**：primary = 非 idle 候选中 `last_action_ms` 最大者；
+//!   SEEK 中的实例即使 pos 暂不可用也不排除；
 //!
 //! 多实例稳定性（关键）：
 //! - [`Aggregator`] 维护**粘性 primary**：用户最近操作过的实例在 1.5s 内
@@ -45,28 +44,36 @@ fn ratio(m: &Member) -> Option<f64> {
     }
 }
 
-/// 纯函数聚合（无粘性）。`forced` 为粘性 primary 时优先使用。
 fn aggregate_with_primary(group: &[&Member], forced: Option<u32>) -> LauncherUpdate {
     let has_playing = group.iter().any(|m| m.state.playing());
 
-    // 粘性 primary：只要该成员仍在组内且非 idle，就用它。
+    // 粘性 primary：仅当该成员仍属于"当前类别"时才生效，避免把 primary
+    // 拉回已暂停的实例（有播放时以播放实例为准）。
     if let Some(pid) = forced {
         if let Some(m) = group
             .iter()
             .copied()
             .find(|m| m.pid == pid && m.state.idle != Some(true))
         {
-            let prog = ratio(m);
-            return LauncherUpdate {
-                progress: prog.unwrap_or(0.0),
-                progress_visible: prog.is_some(),
-                has_playing,
-                primary_pid: m.pid,
+            let eligible = if has_playing {
+                m.state.playing()
+            } else {
+                m.state.pos.is_some() || m.state.seeking == Some(true)
             };
+            if eligible {
+                let prog = ratio(m);
+                return LauncherUpdate {
+                    progress: prog.unwrap_or(0.0),
+                    progress_visible: prog.is_some(),
+                    has_playing,
+                    primary_pid: m.pid,
+                };
+            }
         }
     }
 
-    // 默认：组内有播放实例 → 选 primary
+    // 有播放实例：以"最后操作过的播放实例"为准（last_action 主导，
+    // seeking 仅作同刻平局键）。
     let playing: Vec<&Member> = group.iter().filter(|m| m.state.playing()).copied().collect();
     if !playing.is_empty() {
         let primary = playing
@@ -74,8 +81,8 @@ fn aggregate_with_primary(group: &[&Member], forced: Option<u32>) -> LauncherUpd
             .copied()
             .max_by_key(|m| {
                 (
-                    m.state.seeking == Some(true),
                     m.last_action_ms,
+                    m.state.seeking == Some(true),
                     m.playing_since_ms.unwrap_or(0),
                     m.pid,
                 )
@@ -90,7 +97,8 @@ fn aggregate_with_primary(group: &[&Member], forced: Option<u32>) -> LauncherUpd
         };
     }
 
-    // 全暂停/空闲：SEEK 中实例即便 pos 暂不可用也不排除
+    // 全暂停/空闲：以"最后操作过的实例"为准；SEEK 中的实例即便 pos
+    // 暂不可用也不排除。
     let candidate = group
         .iter()
         .filter(|m| {
@@ -100,8 +108,8 @@ fn aggregate_with_primary(group: &[&Member], forced: Option<u32>) -> LauncherUpd
         .copied()
         .max_by_key(|m| {
             (
-                m.state.seeking == Some(true),
                 m.last_action_ms,
+                m.state.seeking == Some(true),
                 m.last_seen_ms,
                 m.pid,
             )
@@ -178,14 +186,25 @@ impl Aggregator {
         }
     }
 
-    /// 结合粘性 primary + SEEK 间隙兜底，对一组成员产出最终 LauncherUpdate。
     pub fn apply(&mut self, desktop: &str, group: &[&Member]) -> LauncherUpdate {
-        // 1) 找出用户最近操作过的成员（last_action 最大且非 idle）
-        let op = group
-            .iter()
-            .copied()
-            .filter(|m| m.last_action_ms > 0 && m.state.idle != Some(true))
-            .max_by_key(|m| (m.last_action_ms, m.pid));
+        let has_playing = group.iter().any(|m| m.state.playing());
+
+        // 1) 在"当前类别"里找出用户最近操作过的成员：
+        //    - 有播放实例时，只在播放实例里选（"最后操作的播放实例"）；
+        //    - 全部暂停时，在非 idle 候选里选（"最后操作的实例"）。
+        let op = if has_playing {
+            group
+                .iter()
+                .copied()
+                .filter(|m| m.state.playing() && m.last_action_ms > 0)
+                .max_by_key(|m| (m.last_action_ms, m.pid))
+        } else {
+            group
+                .iter()
+                .copied()
+                .filter(|m| m.last_action_ms > 0 && m.state.idle != Some(true))
+                .max_by_key(|m| (m.last_action_ms, m.pid))
+        };
 
         // 2) 更新粘性：出现新操作者（换了 pid 或 last_action 更大）则重新计时
         if let Some(o) = op {
@@ -199,7 +218,8 @@ impl Aggregator {
             }
         }
 
-        // 3) 粘性有效期内强制该成员为 primary，消除 IPC 延迟窗口内的抖动
+        // 3) 粘性有效期内强制该成员为 primary；aggregate_with_primary 会再次
+        //    校验其是否仍属于当前类别（播放/候选），避免跨类别强制。
         let forced = self
             .sticky
             .get(desktop)
@@ -291,15 +311,56 @@ mod tests {
     }
 
     #[test]
-    fn seeking_playing_instance_wins_over_recent_other() {
+    fn last_operated_playing_instance_wins() {
+        // a 仍在 SEEK，但用户随后操作了 b —— 以最后操作的播放实例 b 为准
         let mut a = member(1, false, 40.0, 100.0, 5);
         a.state.seeking = Some(true);
         a.last_action_ms = 10;
         let mut b = member(2, false, 70.0, 100.0, 9);
         b.last_action_ms = 100;
         let u = aggregate(&[&a, &b]);
-        assert!((u.progress - 0.4).abs() < 1e-9, "progress={}", u.progress);
+        assert!((u.progress - 0.7).abs() < 1e-9, "progress={}", u.progress);
+        assert_eq!(u.primary_pid, 2);
+    }
+
+    #[test]
+    fn playing_beats_recently_operated_paused() {
+        // A 在播放，B 暂停但 last_action 更新 —— 有播放时以播放实例为准
+        let mut a = member(1, false, 50.0, 100.0, 5);
+        a.last_action_ms = 10;
+        let mut b = member(2, true, 30.0, 100.0, 9);
+        b.last_action_ms = 100;
+        let u = aggregate(&[&a, &b]);
+        assert!(u.has_playing);
         assert_eq!(u.primary_pid, 1);
+        assert!((u.progress - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sticky_does_not_pull_primary_onto_paused_instance() {
+        // 经 Aggregator：op 只在播放类别里选，粘性也不会拉到暂停的 B
+        let mut agg = Aggregator::new();
+        let mut a = member(1, false, 50.0, 100.0, 5);
+        a.last_action_ms = 10;
+        let mut b = member(2, true, 30.0, 100.0, 9);
+        b.last_action_ms = 100;
+        let g: Vec<&Member> = vec![&a, &b];
+        let u = agg.apply("d", &g);
+        assert_eq!(u.primary_pid, 1);
+        assert!((u.progress - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn last_paused_instance_wins_when_all_paused() {
+        // A、B 均暂停；B 最后暂停（last_action 最大）→ primary = B
+        let mut a = member(1, true, 20.0, 100.0, 5);
+        a.last_action_ms = 100; // A 之前被 SEEK 过
+        let mut b = member(2, true, 60.0, 100.0, 9);
+        b.last_action_ms = 200; // B 最后暂停
+        let u = aggregate(&[&a, &b]);
+        assert!(!u.has_playing);
+        assert_eq!(u.primary_pid, 2);
+        assert!((u.progress - 0.6).abs() < 1e-9);
     }
 
     #[test]
