@@ -75,6 +75,7 @@ struct LeaderState {
     conns: HashMap<u32, FramedConn>,
     pending: Vec<FramedConn>,
     members: Vec<Member>,
+    meta: HashMap<u32, (u64, String)>,
     /// SEEK 间隙兜底（随任期创建，易主自动重置）。
     aggregator: Aggregator,
     last_beat: Instant,
@@ -226,11 +227,16 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     ElectOutcome::Elected(listener) => {
                         dlog("became LEADER");
                         let members = bootstrap_members(&registry, &me);
+                        let meta: HashMap<u32, (u64, String)> = members
+                            .iter()
+                            .map(|m| (m.pid, (m.start_ms, m.desktop.clone())))
+                            .collect();
                         let mut ls = LeaderState {
                             listener,
                             conns: HashMap::new(),
                             pending: Vec::new(),
                             members,
+                            meta,
                             aggregator: Aggregator::new(),
                             last_beat: Instant::now(),
                             last_lease: Instant::now(),
@@ -253,7 +259,14 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     });
                 }
                 match fc.poll() {
-                    Ok(Some(Wire::Members { .. })) | Ok(Some(Wire::Pong { .. })) => {
+                    Ok(Some(Wire::Members { .. })) => {
+                        last_leader_seen = Instant::now();
+                        // 心跳 ack：让 leader 刷新本成员 last_seen_ms。
+                        // 否则 follower 状态静止（无 State 变化）时会被 leader 误判失活而 prune，
+                        // 之后其 State 因 members 里找不到对应项而被静默丢弃，永久失联。
+                        let _ = fc.send(&Wire::Pong { ts_ms: now_ms() });
+                    }
+                    Ok(Some(Wire::Pong { .. })) => {
                         last_leader_seen = Instant::now();
                     }
                     Ok(Some(Wire::Ping { ts_ms })) => {
@@ -270,11 +283,16 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                 for m in members.iter_mut() {
                                     m.last_seen_ms = now_ms();
                                 }
+                                let meta: HashMap<u32, (u64, String)> = members
+                                    .iter()
+                                    .map(|m| (m.pid, (m.start_ms, m.desktop.clone())))
+                                    .collect();
                                 let mut ls = LeaderState {
                                     listener,
                                     conns: HashMap::new(),
                                     pending: Vec::new(),
                                     members,
+                                    meta,
                                     aggregator: Aggregator::new(),
                                     last_beat: Instant::now(),
                                     last_lease: Instant::now(),
@@ -494,6 +512,7 @@ impl LeaderState {
         for mut pc in pending.drain(..) {
             match pc.poll() {
                 Ok(Some(Wire::Hello { pid, start_ms, desktop })) => {
+                    self.meta.insert(pid, (start_ms, desktop.clone()));
                     if let Some(m) = self.members.iter_mut().find(|m| m.pid == pid) {
                         m.start_ms = start_ms;
                         m.desktop = desktop;
@@ -536,10 +555,28 @@ impl LeaderState {
                                 changed = true;
                             }
                             m.last_seen_ms = now_ms();
+                        } else if let Some((start_ms, desktop)) = self.meta.get(pid).cloned() {
+                            dlog(format!("re-admit pruned member pid={pid}"));
+                            self.members.push(Member {
+                                pid: *pid,
+                                start_ms,
+                                desktop,
+                                state,
+                                playing_since_ms,
+                                last_seen_ms: now_ms(),
+                                last_action_ms,
+                            });
+                            changed = true;
                         }
                     }
                     Ok(Some(Wire::Ping { ts_ms })) => {
                         let _ = fc.send(&Wire::Pong { ts_ms });
+                        if let Some(m) = self.members.iter_mut().find(|m| m.pid == *pid) {
+                            m.last_seen_ms = now_ms();
+                        }
+                    }
+                    Ok(Some(Wire::Pong { .. })) => {
+                        // follower 对 Members 心跳的 ack：证明存活，刷新时间戳
                         if let Some(m) = self.members.iter_mut().find(|m| m.pid == *pid) {
                             m.last_seen_ms = now_ms();
                         }
@@ -695,7 +732,7 @@ mod tests {
         apply_event(&mut st, &mut since, &mut action, PlayerEvent::Paused(Some(false)));
         assert_eq!(action, after_resume);
     }
-    
+
     #[test]
     fn pause_refreshes_last_action_only_on_transition() {
         let mut st = PlayerState::default();
