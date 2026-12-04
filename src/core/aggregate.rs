@@ -35,11 +35,25 @@ use super::player::Member;
 pub struct LauncherUpdate {
     pub progress: f64,
     pub progress_visible: bool,
-    /// 内部标记：组内是否有播放中实例。不下发；参与 `PartialEq` 让 playing
-    /// 状态翻转时 EmitGate 能感知变化。
+    /// 内部标记：组内是否有播放中实例。**不下发**，也不参与 EmitGate 的
+    /// 发送判定（DBus 协议只带 `progress` / `progress-visible`，仅有 has_playing
+    /// 翻转时不需要上报）。
     pub has_playing: bool,
     /// 内部标记：本轮选出的 primary 成员 pid；primary 切换时 EmitGate 绕过节流。
     pub primary_pid: u32,
+}
+
+impl LauncherUpdate {
+    /// “隐藏进度”上报：某 desktop 的最后一个成员退出时使用，
+    /// 否则 launcher 上的进度徽标会一直停留在旧值。
+    pub fn hidden() -> Self {
+        LauncherUpdate {
+            progress: 0.0,
+            progress_visible: false,
+            has_playing: false,
+            primary_pid: 0,
+        }
+    }
 }
 
 /// 计算某成员的播放进度比例（0.0–1.0）。
@@ -65,12 +79,7 @@ fn select_successor(group: &[&Member]) -> LauncherUpdate {
         .collect();
 
     if candidates.is_empty() {
-        return LauncherUpdate {
-            progress: 0.0,
-            progress_visible: false,
-            has_playing: false,
-            primary_pid: 0,
-        };
+        return LauncherUpdate::hidden();
     }
 
     let has_playing = group.iter().any(|m| m.state.playing());
@@ -214,6 +223,12 @@ impl Aggregator {
             self.last_good.insert(key, (u.progress, Instant::now()));
         }
         u
+    }
+
+    /// 丢弃已没有任何成员的 desktop 的持有者/兜底缓存，避免长期运行时无限累积。
+    pub fn retain_desktops(&mut self, keep: &[String]) {
+        self.holders.retain(|d, _| keep.contains(d));
+        self.last_good.retain(|(d, _), _| keep.contains(d));
     }
 }
 

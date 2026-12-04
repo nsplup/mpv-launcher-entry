@@ -16,26 +16,27 @@ MPV C 插件（Rust 实现）：把播放进度上报给桌面 launcher（Unity 
   （0700，按 UID 隔离）。
 - **LEADER 制度**（判序键 `(启动时间, pid)` 升序 —— 谁先来谁主持）：
   - **禅让**：leader 干净退出（mpv quit）时，先写交接快照、unlink socket、
-    再把完整成员表单发给资历最老的存活继任者；继任立即接管，进度上报零中断。
+    再把完整成员表单播给资历最老且仍在线的继任者；继任立即接管，进度上报零中断。
   - **再选举**：leader 崩溃（如 `kill -9`）后，follower 在心跳超时（≤4s）内
     通过 flock 串行化的候选流程重新选举，租约 + 唯一 socket 双重防脑裂。
-- **聚合规则**：
-  - 有实例在播放 → 进度取 primary，判据为 `(last_action_ms, seeking,
-    playing_since_ms, pid)` 降序 —— "用户最后操作过的正在播放实例"
-    （SEEK 开始/完成、暂停→播放、播放→暂停、切歌都会刷新 last_action_ms；
-    seeking 仅作同刻平局键）；
-  - 全部暂停 → primary = 非 idle 候选中 `last_action_ms` 最大者（即最后
-    操作过的实例），只要有合法 progress（pos + duration）`progress-visible`
-    保持 true；
-  - 全部空闲 → 隐藏进度；
-  - **粘性 primary**：最后操作过的实例在 1.5s 内强制为 primary，且不会跨
-    类别强制（有播放时粘性不落到已暂停实例上）；
-  - **seek 活跃窗口（主动适配 SEEK）**：`seeking` 每次活动都会续期一个短窗口
-    （默认 600ms）。拖拽/连点时 `seeking` 会在 true/false 间快速翻转，窗口用来
-    桥接这些空隙——即使此刻 `seeking==false`，正在被操作的实例仍保持 primary
-    可当选，不会在空隙里掉主、进度回落到其他实例；窗口过期后自动恢复常规规则。
+  - **leader 存活校验**：连接 hub 成功不代表 leader 还在工作（内核会代为完成
+    connect）。follower 追随前必须先收到 leader 的心跳帧（≤1.2s），否则视作陈旧
+    socket 剔除并重新选举——被挂起或卡死的 leader 不会永久阻塞上报。
+  - **退位**：leader 续租时若发现租约已被新 leader 接管（例如 socket 文件被
+    `/tmp` 清理器删除后有新实例完成选举），会立即退位并释放 listener。
+- **聚合规则**（事件驱动的粘性 primary，实现见 `src/core/aggregate.rs`）：
+  - primary **只在夺权事件时切换**：加载文件（启动 / 切歌）、恢复播放、
+    开始拖拽（`seeking` 变为 true）、进入全屏。发出夺权事件的实例成为 primary。
+  - 暂停、松开拖拽、进度 / 时长变化、退出全屏、窗口焦点变化都**不会**让
+    primary 切换；没有新的夺权事件时 primary 一直保持。
+  - primary 退出或进入 idle 时，在剩余非 idle 成员中按
+    `(是否播放, 是否有焦点, last_action_ms, pid)` 降序选继任者并锁定。
+  - 全部暂停 → 仍是 primary 的实例显示自己的进度，`progress-visible` 保持 true；
+  - 全部空闲 → 隐藏进度；某个 desktop 的最后一个实例退出 → 补发一次隐藏信号，
+    避免 launcher 上的进度徽标残留。
   - **SEEK 间隙兜底（安全网）**：本地会保留 `time-pos`/`duration`，正常 SEEK
-    不会丢失进度；仅当比例确实短暂不可用时，才用该实例上次有效值顶住（≤3s）。
+    不会丢失进度；仅当比例确实短暂不可用时，才用该 primary 自己上次有效值顶住
+    （按 desktop + primary 分桶，≤3s）。
 - **按 desktop 分组**：成员可各自声明不同的 desktop 文件名，分组独立上报。
 
 ## 安装
@@ -88,7 +89,8 @@ make install # 目标已存在时会询问是否覆盖（非交互环境下会�
 ```
 
 其他日常指令：`make build`（debug 构建）、`make test`（单元测试）、
-`make itest`（多实例集成测试）、`make mock`（启动 le-mock）、`make clean`。
+`make itest`（多实例集成测试，需要 `dbus-run-session` 与 `dbus-monitor`）、
+`make mock`（启动 le-mock）、`make clean`。
 
 依赖：仅 Rust 稳定工具链（zbus 为纯 Rust 实现，无需 libdbus）。
 
@@ -106,10 +108,15 @@ mpv client.h 绑定为手写子集，构建期无需安装 mpv 也可编译。
 ## 无 mpv 环境联调
 
 `le-mock` 模拟 mpv 实例（进度每秒 +1，stdin：`q` 模拟退出、`p` 切换暂停、
-`s` 模拟 SEEK）：
+`s` 模拟 SEEK）。集成测试在 `dbus-run-session` 的独立 Session Bus 内运行双实例，
+并用 `dbus-monitor` 抓取信号做断言（仅 leader 上报、禅让后新 leader 接管、
+`kill -9` 后再选举、全部暂停保持可见、全部退出后隐藏进度）；任一断言失败脚本
+以非 0 退出，可直接用于 CI：
 
 ```bash
-bash tests/itest.sh all   # 覆盖禅让（handoff）与 kill -9 再选举（kill9）两种场景
+make itest                   # 等价于 bash tests/itest.sh all
+bash tests/itest.sh handoff  # 仅禅让场景
+bash tests/itest.sh kill9    # 仅 kill -9 再选举场景
 ```
 
 ## 安全边界（UNSAFE / SAFE 隔离）
@@ -126,9 +133,14 @@ bash tests/itest.sh all   # 覆盖禅让（handoff）与 kill -9 再选举（kil
 ## 故障排查
 
 - 设置 `LE_DEBUG=1` 环境变量查看插件调试日志（stderr）。
-- 桌面上看不到进度：确认 launcher 支持 LauncherEntry 协议且对应应用图标已固定；
-  确认 `desktop=` 与实际 desktop 文件名一致。
+- 桌面上看不到进度：先确认 mpv 所在环境有 Session Bus（从 TTY / ssh / cron 启动
+  且未设置 `DBUS_SESSION_BUS_ADDRESS` 时，插件不会报错、只是静默不上报，日志里会
+  有 `dbus: session bus unavailable`）；再确认 launcher 支持 LauncherEntry 协议且
+  对应应用图标已固定；确认 `desktop=` 与实际 desktop 文件名一致。
 - 多实例只有一个上报：这是设计行为（仅 LEADER 发信号）。
 - 日志出现 `bind_hub failed ... path must be shorter than SUN_LEN`：Unix domain
-  socket 路径超过 108 字节（`mpv-le/hub.sock` 前的基目录须 ≤99 字符）。通常是
-  `XDG_RUNTIME_DIR` 本身路径过深所致；用更浅的运行时目录即可。
+  socket 路径上限 108 字节（含结尾 NUL，即路径最长 107）。`/mpv-le/hub.sock`
+  占 16 字节，所以基目录（通常是 `XDG_RUNTIME_DIR`）须 ≤ 91 字符。路径过深时
+  换一个更浅的运行时目录即可。
+- 日志出现 `lease taken over → stepping down`：本实例的 hub.sock 已被删除并被
+  新实例接管（常见于 `/tmp` 回退目录被清理），属正常退位，随后会自动追随新 leader。

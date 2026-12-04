@@ -10,8 +10,9 @@
 //! 判序键 `(start_ms, pid)` 升序。
 //!
 //! ## 禅让
-//! leader 干净退出时：写交接快照 → unlink hub.sock → 通过继任者专属连接单发
-//! Handoff → 等待 ACK → Goodbye → 退出。进度上报零中断。
+//! leader 干净退出时：写交接快照 → unlink hub.sock → 通过继任者专属连接单播
+//! Handoff → 等待继任者确认（≤300ms，收到任意一帧即可，不校验内容）→ Goodbye → 退出。
+//! 进度上报零中断。
 //!
 //! ## 再选举
 //! follower 检测到 hub 断连 / 心跳超时后进入候选流程（flock 串行）：
@@ -19,21 +20,28 @@
 //! 孤儿租约（leader 已退出），直接登记候选并留出稳定窗让“资历更老者”先登记；
 //! 稳定窗后仍是候选中最老者 → 抢绑 hub.sock 成为新 leader。
 //!
+//! **连接成功 ≠ leader 存活**：内核会在 leader 进程停摆时照样完成 connect
+//! （backlog），所以追随前必须先发 Hello 并在 [`LEADER_SILENCE_MS`] 内收到
+//! leader 的心跳帧；收不到即视为陈旧 socket，剔除后转入候选流程。
+//!
 //! ## 防脑裂
-//! 任一时刻至多一个进程绑着 hub.sock；租约 + flock 双保险；续租时校验租约归属，
-//! 未过期的他人租约不会被覆盖——“复活”的旧 leader 无法劫持新 leader 的租约，
-//! 其自身也不再被任何成员追随（实际通信走唯一的 hub.sock）。
+//! 任一时刻至多一个进程绑着 hub.sock；租约 + flock 双保险。
+//! - 续租时校验租约归属，未过期的他人租约不会被覆盖；leader 发现租约易主
+//!   会立即退位（释放 listener），其 follower 随即重新选举。
+//! - 新 leader 绑定 hub.sock 后**强制接管**租约（[`claim_lease`]），这样被
+//!   unlink 了 socket 的旧 leader 才能在下一次续租时察觉并退位。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
+use super::ipc::{FramedConn, Wire};
 use super::player::Member;
 use super::{dlog, now_ms};
 
@@ -45,6 +53,9 @@ pub const HEARTBEAT_MS: u64 = 500;
 pub const STALE_MEMBER_MS: u64 = 4000; // follower 心跳超时 / leader 剔除失活成员
 const CLAIM_TTL_MS: u64 = 600;
 const STABLE_WINDOW_MS: u64 = 120; // 候选稳定窗，随后追加随机抖动
+/// 追随前等待 leader 首帧的上限。leader 每 HEARTBEAT_MS 广播一次 Members，
+/// 超过此值仍无任何帧，说明 socket 文件在位但 leader 已停摆。
+const LEADER_SILENCE_MS: u64 = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Identity {
@@ -230,14 +241,49 @@ pub fn connect_hub(base: &Path, _timeout: Duration) -> Option<UnixStream> {
     UnixStream::connect(path).ok()
 }
 
-fn connect_retry(base: &Path, tries: usize, gap: Duration) -> Option<UnixStream> {
-    for _ in 0..tries {
-        if let Some(s) = connect_hub(base, Duration::from_millis(250)) {
-            return Some(s);
-        }
-        std::thread::sleep(gap);
+/// 连接 hub 并验证 leader 确实在工作；成功时返回已入会（已发 Hello）的连接。
+///
+/// 内核 backlog 会让 connect 在 leader 停摆（被挂起、线程卡死）时照样成功，
+/// 所以 connect 成功不能作为“leader 健在”的依据。这里先发 Hello 入会，
+/// 再等待 leader 的第一条心跳帧（leader 每 `HEARTBEAT_MS` 广播一次 Members）；
+/// 超过 [`LEADER_SILENCE_MS`] 仍无帧则判定为陈旧连接并放弃。
+/// 返回 `FramedConn` 而非裸流，是为了保留接收缓冲里可能已经到达的后续帧。
+pub fn connect_verified(base: &Path, me: &Identity, desktop: &str) -> Option<FramedConn> {
+    let stream = connect_hub(base, Duration::from_millis(250))?;
+    let mut fc = FramedConn::new(stream);
+    if fc
+        .send(&Wire::Hello { pid: me.pid, start_ms: me.start_ms, desktop: desktop.to_string() })
+        .is_err()
+    {
+        return None;
     }
-    None
+    let deadline = Instant::now() + Duration::from_millis(LEADER_SILENCE_MS);
+    loop {
+        let got_frame = match fc.poll() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => return None,
+        };
+        if got_frame {
+            return Some(fc);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
+}
+
+/// 在注册表锁保护下剔除陈旧的 hub.sock。
+///
+/// 调用方必须已经确认 socket 可连接但 leader 无响应（见 [`connect_verified`]）。
+/// 持锁是为了不与正在禅让 / 绑定的新 leader 交错删文件。
+fn remove_stale_hub(base: &Path) {
+    let registry = Registry::new(base);
+    let _guard = registry.lock();
+    match fs::remove_file(hub_sock(base)) {
+        Ok(()) => dlog("election: removed unresponsive hub.sock"),
+        Err(_) => {}
+    }
 }
 
 pub enum BindResult {
@@ -281,7 +327,8 @@ pub fn bind_hub(base: &Path) -> BindResult {
 
 pub enum ElectOutcome {
     Elected(UnixListener),
-    Followed(UnixStream),
+    /// 已验证 leader 有心跳、且已发送 Hello 的连接。
+    Followed(FramedConn),
     Failed,
 }
 
@@ -291,12 +338,19 @@ fn earlier(a: (u64, u32), b: (u64, u32)) -> bool {
 }
 
 /// 完整选举流程（含回归追随）。可安全地反复调用。
-pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
+///
+/// `desktop` 仅用于追随时的 Hello 入会（leader 需要先收到 Hello 才会把连接
+/// 纳入心跳广播，否则无法验证 leader 是否存活）。
+pub fn elect(base: &Path, me: &Identity, desktop: &str) -> ElectOutcome {
     let mut jitter_seed = (me.pid as u64) ^ now_ms();
     for _attempt in 0..10 {
-        // 0) hub 已在位 → 直接追随
-        if let Some(s) = connect_hub(base, Duration::from_millis(250)) {
-            return ElectOutcome::Followed(s);
+        // 0) hub 已在位 → 验证 leader 有心跳后直接追随。
+        //    connect 成功不代表 leader 存活：停摆的 leader 仍由内核完成握手。
+        if hub_sock(base).exists() {
+            match connect_verified(base, me, desktop) {
+                Some(s) => return ElectOutcome::Followed(s),
+                None => remove_stale_hub(base),
+            }
         }
 
         // 1) 抢注册表锁（串行化候选流程）
@@ -316,7 +370,7 @@ pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
                     dlog("election: lease present but hub.sock missing → treating lease as stale");
                 } else {
                     drop(guard);
-                    if let Some(s) = connect_retry(base, 6, Duration::from_millis(50)) {
+                    if let Some(s) = connect_verified(base, me, desktop) {
                         return ElectOutcome::Followed(s);
                     }
                     continue; // 租约名义有效但不可达 → 下一轮视作失效
@@ -331,7 +385,7 @@ pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
         if data.claims.iter().any(|c| earlier((c.start_ms, c.pid), mine)) {
             drop(guard);
             dlog(format!("election: standing down for senior candidate"));
-            if let Some(s) = connect_retry(base, 10, Duration::from_millis(80)) {
+            if let Some(s) = connect_verified(base, me, desktop) {
                 return ElectOutcome::Followed(s);
             }
             continue;
@@ -357,7 +411,7 @@ pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
             d.claims.retain(|c| !(c.pid == me.pid && c.start_ms == me.start_ms));
             guard.store(&d);
             drop(guard);
-            if let Some(s) = connect_retry(base, 10, Duration::from_millis(80)) {
+            if let Some(s) = connect_verified(base, me, desktop) {
                 return ElectOutcome::Followed(s);
             }
             continue;
@@ -371,7 +425,7 @@ pub fn elect(base: &Path, me: &Identity) -> ElectOutcome {
         dlog(format!("election: won (pid={} start={})", me.pid, me.start_ms));
         return match bind_hub(base) {
             BindResult::Bound(l) => ElectOutcome::Elected(l),
-            BindResult::AlreadyServed(s) => ElectOutcome::Followed(s),
+            BindResult::AlreadyServed(s) => ElectOutcome::Followed(FramedConn::new(s)),
             BindResult::Failed(e) => {
                 dlog(format!("election: bind_hub failed after winning claims: {e}"));
                 ElectOutcome::Failed
@@ -405,12 +459,13 @@ pub fn take_handoff(registry: &Registry, max_age_ms: u64) -> Option<Vec<Member>>
     Some(rec.members)
 }
 
-/// leader 任期内的租约续期。
+/// leader 任期内的租约续期。返回租约是否仍归自己。
 ///
 /// 只在租约空闲（无租约或已过期）或归属自己时才写入；租约已易主且未过期时
-/// 不覆盖——否则被冻结后“复活”的旧 leader 会劫持新 leader 的租约，使 follower
-/// 在“租约名义有效但 leader 不可达”时反复重试、无法完成再选举。
-pub fn renew_lease(registry: &Registry, me: &Identity) {
+/// 不覆盖并返回 `false`——调用方（core 主循环）必须据此立即退位，否则会形成
+/// 旧 leader（socket 已被 unlink）与新 leader 并行上报的双 leader 局面。
+pub fn renew_lease(registry: &Registry, me: &Identity) -> bool {
+    let mut ok = true;
     registry.mutate(|d| {
         let now = now_ms();
         let takeover_ok = match &d.lease {
@@ -422,10 +477,11 @@ pub fn renew_lease(registry: &Registry, me: &Identity) {
         };
         if !takeover_ok {
             dlog(format!(
-                "renew_lease: lease held by pid={} start={} (unexpired) — not overwriting",
+                "renew_lease: lease held by pid={} start={} (unexpired) — stepping down",
                 d.lease.as_ref().unwrap().leader_pid,
                 d.lease.as_ref().unwrap().leader_start_ms,
             ));
+            ok = false;
             return;
         }
         d.lease = Some(Lease {
@@ -434,6 +490,34 @@ pub fn renew_lease(registry: &Registry, me: &Identity) {
             expires_ms: now_ms() + LEASE_MS,
         });
     });
+    // 注册表锁拿不到时 mutate 静默失败；此时租约状态未知，按“仍是自己的”处理，
+    // 下一轮续租再判定。
+    ok
+}
+
+/// 新 leader 绑定 hub.sock 成功后调用：无条件写入自己的租约。
+///
+/// 只有持有唯一 hub.sock 的进程才会走到这里，因此允许接管旧 leader 的租约
+/// （典型场景：`/tmp` 清理器删掉了旧 leader 的 socket 文件，新实例据“孤儿租约”
+/// 完成选举）。旧 leader 会在下一次 [`renew_lease`] 时发现租约易主并退位。
+pub fn claim_lease(registry: &Registry, me: &Identity) {
+    registry.mutate(|d| {
+        d.lease = Some(Lease {
+            leader_pid: me.pid,
+            leader_start_ms: me.start_ms,
+            expires_ms: now_ms() + LEASE_MS,
+        });
+        d.claims.clear();
+    });
+}
+
+/// 退出时是否可以 unlink hub.sock：只有租约归属自己（或当前无租约）才行。
+/// 已被新 leader 接管的旧 leader 不得删掉新 leader 的 socket 文件。
+pub fn can_remove_hub(registry: &Registry, me: &Identity) -> bool {
+    match registry.load().lease {
+        None => true,
+        Some(l) => l.leader_pid == me.pid && l.leader_start_ms == me.start_ms,
+    }
 }
 
 #[cfg(test)]
@@ -450,37 +534,84 @@ mod tests {
 
     #[test]
     fn uid_parses() {
-        assert!(uid() < 65536);
+        // LDAP / 企业域账号的 UID 经常 ≥ 100000，root 为 0；不能假设具体数值，
+        // 只要求解析结果不是 u32::MAX（解析失败路径不会产生它，此处仅作烟测）。
+        assert_ne!(uid(), u32::MAX);
     }
 
-    /// 回归：他人未过期的租约不得被续租覆盖（防"复活"旧 leader 劫持租约）。
+    /// 回归：他人未过期的租约不得被续租覆盖（防"复活"旧 leader 劫持租约），
+    /// 且续租失败必须返回 false 以便调用方退位。
     #[test]
     fn renew_lease_does_not_hijack_foreign_lease() {
         let dir = std::env::temp_dir().join(format!("le-election-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let reg = Registry::new(&dir);
         let me = Identity { pid: 1000, start_ms: 5000 };
+        let other = Identity { pid: 2000, start_ms: 4000 };
 
-        // 他人未过期租约 → 续租必须无效
+        // 他人未过期租约 → 续租必须失败且不改写
         reg.mutate(|d| {
             d.lease = Some(Lease { leader_pid: 2000, leader_start_ms: 4000, expires_ms: now_ms() + 10_000 })
         });
-        renew_lease(&reg, &me);
-        assert_eq!(reg.load().lease.unwrap().leader_pid, 2000);
+        assert!(!renew_lease(&reg, &me), "他人未过期租约必须导致续租失败");
+        let l = reg.load().lease.unwrap();
+        assert_eq!(l.leader_pid, 2000);
 
         // 他人已过期租约 → 可接管
         reg.mutate(|d| {
             d.lease = Some(Lease { leader_pid: 2000, leader_start_ms: 4000, expires_ms: now_ms().saturating_sub(1) })
         });
-        renew_lease(&reg, &me);
+        assert!(renew_lease(&reg, &me));
         let l = reg.load().lease.unwrap();
         assert_eq!(l.leader_pid, 1000);
         assert_eq!(l.leader_start_ms, 5000);
 
         // 自己的租约 → 正常续期
-        renew_lease(&reg, &me);
+        assert!(renew_lease(&reg, &me));
         assert_eq!(reg.load().lease.unwrap().leader_pid, 1000);
 
+        // 新 leader 绑定 socket 后强制接管租约；旧 leader 随后续租必须失败并退位
+        claim_lease(&reg, &other);
+        assert_eq!(reg.load().lease.unwrap().leader_pid, 2000);
+        assert!(!renew_lease(&reg, &me), "租约易主后旧 leader 续租必须失败");
+        assert_eq!(reg.load().lease.unwrap().leader_pid, 2000, "旧 leader 不得覆盖新租约");
+
+        // 退出时的 unlink 权限：只有租约归属自己（或无租约）才允许
+        assert!(!can_remove_hub(&reg, &me));
+        assert!(can_remove_hub(&reg, &other));
+        reg.mutate(|d| d.lease = None);
+        assert!(can_remove_hub(&reg, &me));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：socket 可连接但 leader 从不发送心跳（进程停摆）时，
+    /// 不得把该连接当作可用 leader。
+    #[test]
+    fn connect_verified_rejects_silent_listener() {
+        let dir = std::env::temp_dir().join(format!("le-silent-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = Identity { pid: 1, start_ms: 1 };
+        assert!(connect_verified(&dir, &me, "d").is_none(), "无 socket 时应失败");
+
+        // 有 listener、内核会完成 connect，但永远不 accept / 不发帧
+        let silent = UnixListener::bind(hub_sock(&dir)).unwrap();
+        let t0 = Instant::now();
+        assert!(connect_verified(&dir, &me, "d").is_none(), "停摆的 leader 不得被追随");
+        assert!(t0.elapsed() >= Duration::from_millis(LEADER_SILENCE_MS));
+        drop(silent);
+        let _ = fs::remove_file(hub_sock(&dir));
+
+        // 有心跳的 leader：accept 后回一帧 Members → 验证通过
+        let l2 = UnixListener::bind(hub_sock(&dir)).unwrap();
+        let _ = std::thread::spawn(move || {
+            let (s, _) = l2.accept().unwrap();
+            let mut fc = FramedConn::new(s);
+            let _ = fc.poll(); // Hello
+            let _ = fc.send(&Wire::Members { members: vec![] });
+            let _ = fc.poll();
+        });
+        assert!(connect_verified(&dir, &me, "d").is_some(), "有心跳的 leader 应被追随");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

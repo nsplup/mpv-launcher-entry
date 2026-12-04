@@ -23,7 +23,8 @@ const NEEDED: &[(&str, i64)] = &[
     ("MPV_FORMAT_DOUBLE", 5),
     ("MPV_EVENT_NONE", 0),
     ("MPV_EVENT_SHUTDOWN", 1),
-    // 关键：PROPERTY_CHANGE 的真实值是 22（14 是早已废弃的旧编号）
+    // 关键：PROPERTY_CHANGE 的值必须以真实头文件为准（22 为当前上游值），
+    // 不能凭记忆手抄——不同 mpv 版本的枚举值曾有过差异。
     ("MPV_EVENT_PROPERTY_CHANGE", 22),
     // 文件加载完成（启动 / 切歌）。夺权事件来源，见 core::PlayerEvent::FileLoaded。
     ("MPV_EVENT_FILE_LOADED", 8),
@@ -113,6 +114,15 @@ fn main() {
     let parsed = if parsed.contains_key("MPV_EVENT_PROPERTY_CHANGE") {
         Some(parsed)
     } else {
+        // 找到了头文件却解析不出关键常量（例如上游改用 `(1 << 4)` 这类表达式）：
+        // 必须显式告警，避免静默回退到硬编码值造成常量漂移。
+        if let Some(p) = &header {
+            println!(
+                "cargo:warning=found {} but could not parse MPV_EVENT_PROPERTY_CHANGE; \
+                 falling back to embedded constants (set MPV_CLIENT_H to override)",
+                p.display()
+            );
+        }
         None
     };
     if let Some(p) = &header {

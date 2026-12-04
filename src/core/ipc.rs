@@ -5,7 +5,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,8 @@ pub enum Wire {
     State {
         state: PlayerState,
         playing_since_ms: Option<u64>,
-        /// 用户最近操作时刻（SEEK 完成 / 恢复播放 / 切歌 / 全屏）。
+        /// 用户最近操作时刻。以下操作都会刷新：SEEK 开始与结束、暂停、恢复播放、
+        /// 切歌（FileLoaded）、全屏切换、Duration 变化（与 `player::Member` 注释一致）。
         last_action_ms: u64,
         /// 自上次 State 以来是否发生过夺权事件
         /// （FileLoaded / Paused(false) / Seeking(true) / Fullscreen(true)）。
@@ -40,20 +41,33 @@ pub enum Wire {
     Goodbye { pid: u32 },
 }
 
+/// 带写超时，防止对端停止读取时 `write_all` 永久阻塞 leader 线程。
+pub const WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// 带 per-connection 接收缓冲的流连接，支持非阻塞式轮询。
 pub struct FramedConn {
     stream: UnixStream,
     buf: Vec<u8>,
+    /// 连接建立时刻，供 leader 侧对待握手连接做超时剔除。
+    since: Instant,
 }
 
 impl FramedConn {
     pub fn new(stream: UnixStream) -> Self {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-        FramedConn { stream, buf: Vec::new() }
+        // 对端长期不读取时 write 会灌满 UDS 缓冲区并阻塞；没有写超时会让
+        // leader 的 broadcast 卡死，进而拖垮所有实例的上报。
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        FramedConn { stream, buf: Vec::new(), since: Instant::now() }
     }
 
     pub fn stream(&self) -> &UnixStream {
         &self.stream
+    }
+
+    /// 连接建立至今的时长。
+    pub fn age(&self) -> Duration {
+        self.since.elapsed()
     }
 
     pub fn send(&mut self, msg: &Wire) -> std::io::Result<()> {

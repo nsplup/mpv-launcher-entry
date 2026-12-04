@@ -4,7 +4,7 @@
 #   make / make dist   构建并复制 target/release/libmpv_launcher_entry.so 到 dist/launcher_entry.so
 #   make build         debug 构建（快速编译检查）
 #   make test          运行单元测试
-#   make itest         多实例集成测试（tests/itest.sh all，需 dbus-run-session）
+#   make itest         多实例集成测试（tests/itest.sh all，需 dbus-run-session + dbus-monitor）
 #   make install       构建并安装到 ~/.config/mpv/scripts/launcher_entry.so
 #   make mock          构建并启动 le-mock（无 mpv 环境联调）
 #   make clean         清理 cargo 产物与 dist/

@@ -27,7 +27,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aggregate::{group_by_desktop, Aggregator, LauncherUpdate};
 use dbus::Notifier;
-use election::{base_dir, take_handoff, write_handoff, ElectOutcome, Identity, Registry};
+use election::{
+    base_dir, can_remove_hub, claim_lease, take_handoff, write_handoff, ElectOutcome, Identity,
+    Registry,
+};
 use ipc::{FramedConn, Wire};
 use player::{Member, PlayerState};
 
@@ -71,6 +74,8 @@ pub fn dlog(msg: impl std::fmt::Display) {
 }
 
 const HANDOFF_SNAPSHOT_MAX_AGE_MS: u64 = 10_000;
+/// leader 侧等待 follower 发送 Hello 的上限；超时即丢弃该待握手连接。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 上报节流：两次发送之间的最小间隔。
 const MIN_EMIT_INTERVAL: Duration = Duration::from_millis(500);
@@ -128,6 +133,21 @@ impl EmitGate {
 
     fn confirm(&mut self, desktop: &str, u: LauncherUpdate) {
         self.last_sent.insert(desktop.to_string(), (u, Instant::now()));
+    }
+
+    /// 已成功上报过的 desktop 集合。
+    fn known_desktops(&self) -> impl Iterator<Item = &str> {
+        self.last_sent.keys().map(|s| s.as_str())
+    }
+
+    /// 上轮已上报、但本轮成员表里已经没有任何成员的 desktop。
+    /// 这些 desktop 必须补发一次“隐藏进度”，否则 launcher 上的徽标会残留。
+    fn departed(&self, groups: &[(String, Vec<&Member>)]) -> Vec<String> {
+        self.last_sent
+            .keys()
+            .filter(|d| !groups.iter().any(|(g, _)| g == *d))
+            .cloned()
+            .collect()
     }
 }
 
@@ -211,31 +231,37 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         if shutdown {
             let mut me2 = me.clone();
             me2.state = state.clone();
-            leave(&mut role, &base, &registry, &me2);
+            leave(&mut role, &base, &registry, &me2, &mut notifier, &mut emit_gate);
             return;
         }
         me.last_seen_ms = now_ms();
 
         // 2) 状态机推进
+        let mut step_down = false;
         let mut taken = std::mem::replace(&mut role, Role::Detached);
         match &mut taken {
             Role::Detached => {
-                // 新连接状态，丢弃上一次角色遗留的意图
-                pending_intent = false;
-                match election::elect(&base, &identity) {
-                    ElectOutcome::Followed(stream) => {
-                        let mut fc = FramedConn::new(stream);
+                // 未入会期间产生的夺权意图不丢弃：带入下一个角色
+                // （follower 通过 State.intent 上报，leader 直接应用）。
+                pending_intent |= had_intent;
+                match election::elect(&base, &identity, &me.desktop) {
+                    ElectOutcome::Followed(mut fc) => {
+                        // elect() 内部已用 Hello 验证过 leader 心跳；这里再发一次
+                        // Hello + 完整状态，确保 leader 以最新身份重建成员表。
                         let _ = fc.send(&Wire::Hello {
                             pid: me.pid,
                             start_ms: me.start_ms,
                             desktop: me.desktop.clone(),
                         });
-                        let _ = fc.send(&Wire::State {
+                        let r = fc.send(&Wire::State {
                             state: state.clone(),
                             playing_since_ms: me.playing_since_ms,
                             last_action_ms: me.last_action_ms,
-                            intent: false,
+                            intent: pending_intent,
                         });
+                        if r.is_ok() {
+                            pending_intent = false;
+                        }
                         dlog("joined existing leader as follower");
                         last_leader_seen = Instant::now();
                         taken = Role::Follower(fc);
@@ -260,8 +286,13 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                             last_beat: Instant::now(),
                             last_lease: Instant::now(),
                         };
-                        renew_lease(&registry, &identity);
+                        // 已持有唯一 hub.sock → 强制接管租约（旧 leader 若还活着会在续租时退位）
+                        claim_lease(&registry, &identity);
                         ls.upsert_self(&me2);
+                        if pending_intent {
+                            ls.aggregator.on_intent(&me.desktop, me.pid);
+                            pending_intent = false;
+                        }
                         taken = Role::Leader(ls);
                     }
                     ElectOutcome::Failed => {
@@ -329,8 +360,13 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                     last_beat: Instant::now(),
                                     last_lease: Instant::now(),
                                 };
-                                renew_lease(&registry, &identity);
+                                // 绑定成功即持有唯一 hub.sock → 强制接管租约
+                                claim_lease(&registry, &identity);
                                 ls.upsert_self(&me2);
+                                if pending_intent {
+                                    ls.aggregator.on_intent(&me.desktop, me.pid);
+                                    pending_intent = false;
+                                }
                                 taken = Role::Leader(ls);
                             }
                             election::BindResult::AlreadyServed(stream) => {
@@ -340,12 +376,15 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                     start_ms: me.start_ms,
                                     desktop: me.desktop.clone(),
                                 });
-                                let _ = nfc.send(&Wire::State {
+                                let r = nfc.send(&Wire::State {
                                     state: state.clone(),
                                     playing_since_ms: me.playing_since_ms,
                                     last_action_ms: me.last_action_ms,
-                                    intent: false,
+                                    intent: pending_intent,
                                 });
+                                if r.is_ok() {
+                                    pending_intent = false;
+                                }
                                 last_leader_seen = Instant::now();
                                 taken = Role::Follower(nfc);
                             }
@@ -396,17 +435,25 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     ls.last_beat = Instant::now();
                 }
                 if ls.last_lease.elapsed() > Duration::from_millis(election::LEASE_MS / 2) {
-                    renew_lease(&registry, &identity);
-                    ls.last_lease = Instant::now();
+                    if renew_lease(&registry, &identity) {
+                        ls.last_lease = Instant::now();
+                    } else {
+                        // 租约已被新 leader 接管（本实例的 hub.sock 已被 unlink）：
+                        // 立即退位，释放 listener；旧 follower 会因 EOF 重新选举。
+                        dlog("lease taken over → stepping down as leader");
+                        step_down = true;
+                    }
                 }
             }
         }
-        role = taken;
+        role = if step_down { Role::Detached } else { taken };
 
         // 3) 仅 LEADER 聚合并上报
         if let Role::Leader(ls) = &mut role {
             let LeaderState { aggregator, members, .. } = ls;
             let groups = group_by_desktop(members.as_slice());
+            let desktops: Vec<String> = groups.iter().map(|(d, _)| d.clone()).collect();
+            aggregator.retain_desktops(&desktops);
             for (desktop, group) in &groups {
                 let u = aggregator.apply(desktop, group);
                 if emit_gate.propose(desktop, &u) {
@@ -417,6 +464,14 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                             desktop, u.progress, u.progress_visible, u.primary_pid
                         ));
                     }
+                }
+            }
+            // 某 desktop 的最后一个成员已退出：补发隐藏信号，清掉 launcher 上的残留进度
+            for desktop in emit_gate.departed(&groups) {
+                let u = LauncherUpdate::hidden();
+                if emit_gate.propose(&desktop, &u) && notifier.emit(&desktop, u.clone()) {
+                    emit_gate.confirm(&desktop, u);
+                    dlog(format!("emit {} progress hidden (no members left)", desktop));
                 }
             }
         }
@@ -597,7 +652,14 @@ impl LeaderState {
                     changed = true;
                 }
                 Ok(Some(_)) => keep.push(pc),
-                Ok(None) => keep.push(pc),
+                // 握手前长时间无数据（connect 后从不发 Hello）→ 丢弃，避免无限累积
+                Ok(None) => {
+                    if pc.age() < HANDSHAKE_TIMEOUT {
+                        keep.push(pc);
+                    } else {
+                        dlog("dropping pending connection without Hello");
+                    }
+                }
                 Err(_) => { /* 握手前断开，直接丢弃 */ }
             }
         }
@@ -652,9 +714,11 @@ impl LeaderState {
                             m.last_seen_ms = now_ms();
                         }
                     }
-                    Ok(Some(Wire::Goodbye { pid })) => {
-                        if !dead.contains(&pid) {
-                            dead.push(pid);
+                    Ok(Some(Wire::Goodbye { .. })) => {
+                        // 以连接本身的 key 为准，不信任消息里声称的 pid：
+                        // 否则任一 follower 都能把别的成员踢下线。
+                        if !dead.contains(pid) {
+                            dead.push(*pid);
                         }
                         changed = true;
                         break;
@@ -719,17 +783,44 @@ fn bootstrap_members(registry: &Registry, me: &Member) -> Vec<Member> {
     members
 }
 
-fn renew_lease(registry: &Registry, identity: &Identity) {
-    election::renew_lease(registry, identity);
+fn renew_lease(registry: &Registry, identity: &Identity) -> bool {
+    election::renew_lease(registry, identity)
 }
 
 // ---------------------------------------------------------------------------
 // 退出：禅让（leader）或退会（follower）
 // ---------------------------------------------------------------------------
 
-fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
+fn leave(
+    role: &mut Role,
+    base: &PathBuf,
+    registry: &Registry,
+    me: &Member,
+    notifier: &mut Notifier,
+    emit_gate: &mut EmitGate,
+) {
     match role {
         Role::Leader(ls) => {
+            // 0) 没有存活连接成员的 desktop：补发隐藏信号，清掉 launcher 上的残留进度
+            //    （有幸存者的 desktop 交给继任者继续上报，避免闪烁）。
+            let with_survivor: Vec<String> = ls
+                .members
+                .iter()
+                .filter(|m| m.pid != me.pid && ls.conns.contains_key(&m.pid))
+                .map(|m| m.desktop.clone())
+                .collect();
+            let known: Vec<String> = emit_gate.known_desktops().map(str::to_string).collect();
+            for desktop in known {
+                if with_survivor.contains(&desktop) {
+                    continue;
+                }
+                let u = LauncherUpdate::hidden();
+                if emit_gate.propose(&desktop, &u) && notifier.emit(&desktop, u.clone()) {
+                    emit_gate.confirm(&desktop, u);
+                    dlog(format!("emit {} progress hidden (leader leaving)", desktop));
+                }
+            }
+
             let survivors: Vec<Member> = ls
                 .members
                 .iter()
@@ -738,23 +829,32 @@ fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
                 .collect();
 
             write_handoff(registry, survivors.clone());
-            let _ = std::fs::remove_file(election::hub_sock(base));
+            // 只有租约仍归自己（或已无租约）才能删 hub.sock；
+            // 若已被新 leader 接管，删掉的是对方的 socket 文件。
+            let identity = Identity { pid: me.pid, start_ms: me.start_ms };
+            if can_remove_hub(registry, &identity) {
+                let _ = std::fs::remove_file(election::hub_sock(base));
+            } else {
+                dlog("leave: hub.sock belongs to a newer leader — leaving it untouched");
+            }
 
             let cutoff = now_ms().saturating_sub(election::STALE_MEMBER_MS);
+            // Handoff 只能通过现存连接送达：只考虑仍在线且未过期的成员。
             let mut cands: Vec<&Member> = survivors
                 .iter()
-                .filter(|m| m.last_seen_ms > cutoff)
+                .filter(|m| m.last_seen_ms > cutoff && ls.conns.contains_key(&m.pid))
                 .collect();
             cands.sort_by_key(|m| (m.start_ms, m.pid));
             if let Some(succ) = cands.first() {
                 dlog(format!("handing off to pid={}", succ.pid));
                 if let Some(fc) = ls.conns.get_mut(&succ.pid) {
                     let _ = fc.send(&Wire::Handoff { members: survivors.clone() });
+                    // 等待继任者确认：只要求在 300ms 内收到任意一帧，不校验内容。
                     let _ = fc.stream().set_read_timeout(Some(Duration::from_millis(300)));
                     let _ = fc.poll();
                 }
             } else {
-                dlog("no living member to hand off to");
+                dlog("no connected member to hand off to");
             }
             ls.broadcast(&Wire::Goodbye { pid: me.pid });
             dlog("leader left cleanly");
@@ -764,7 +864,9 @@ fn leave(role: &mut Role, base: &PathBuf, registry: &Registry, me: &Member) {
             dlog("follower left cleanly");
         }
         Role::Detached => {
-            write_handoff(registry, vec![me.clone()]);
+            // 未入会（选举失败 / 心跳超时后尚未重连）的实例不持有任何 leader 专属状态，
+            // 绝不能改写注册表：否则会抹掉真实 leader 的租约、覆盖它的禅让快照。
+            dlog("detached instance left (registry untouched)");
         }
     }
     dlog("leave() done");
@@ -912,5 +1014,23 @@ mod tests {
         g.confirm("d", b.clone());
         let b2 = LauncherUpdate { progress: 0.31, progress_visible: true, has_playing: true, primary_pid: 2 };
         assert!(!g.propose("d", &b2), "同 primary 的微变应被节流");
+    }
+
+    /// 回归：某 desktop 的最后一个成员退出后，必须补发一次隐藏信号，且只发一次。
+    #[test]
+    fn departed_desktop_gets_exactly_one_hidden_update() {
+        let mut g = EmitGate::new();
+        let a = LauncherUpdate { progress: 0.5, progress_visible: true, has_playing: true, primary_pid: 1 };
+        g.confirm("a", a);
+        let still: Vec<(String, Vec<&Member>)> = vec![("a".into(), vec![]), ("b".into(), vec![])];
+        assert!(g.departed(&still).is_empty(), "仍有成员的 desktop 不算退出");
+
+        let gone: Vec<(String, Vec<&Member>)> = vec![("b".into(), vec![])];
+        assert_eq!(g.departed(&gone), vec!["a".to_string()]);
+
+        let h = LauncherUpdate::hidden();
+        assert!(g.propose("a", &h), "成员清空后应允许补发隐藏信号");
+        g.confirm("a", h.clone());
+        assert!(!g.propose("a", &h), "隐藏信号不应重复发送");
     }
 }
