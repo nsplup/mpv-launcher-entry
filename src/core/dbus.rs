@@ -57,7 +57,7 @@ impl Notifier {
     }
 
     /// 发送一条 Update 信号。返回是否成功；失败时丢弃连接并进入退避，下轮再重连。
-    pub fn emit(&mut self, desktop: &str, u: LauncherUpdate) -> bool {
+    pub fn emit(&mut self, desktop: &str, u: &LauncherUpdate) -> bool {
         if !self.ensure() {
             return false;
         }

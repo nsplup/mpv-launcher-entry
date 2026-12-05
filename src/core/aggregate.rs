@@ -111,8 +111,9 @@ pub fn aggregate(group: &[&Member]) -> LauncherUpdate {
 }
 
 /// 按 desktop 分组（保持确定性顺序）。
-pub fn group_by_desktop(members: &[Member]) -> Vec<(String, Vec<&Member>)> {
-    let mut desktops: Vec<String> = members.iter().map(|m| m.desktop.clone()).collect();
+/// 键借用自 `members`，避免在 20ms 主循环上重复分配 desktop 字符串。
+pub fn group_by_desktop(members: &[Member]) -> Vec<(&str, Vec<&Member>)> {
+    let mut desktops: Vec<&str> = members.iter().map(|m| m.desktop.as_str()).collect();
     desktops.sort();
     desktops.dedup();
     desktops
@@ -129,7 +130,7 @@ pub fn group_by_desktop(members: &[Member]) -> Vec<(String, Vec<&Member>)> {
 
 /// 无粘性版本（保留供测试/参考；core 使用 [`Aggregator::apply`]）。
 #[allow(dead_code)]
-pub fn aggregate_all(members: &[Member]) -> Vec<(String, LauncherUpdate)> {
+pub fn aggregate_all(members: &[Member]) -> Vec<(&str, LauncherUpdate)> {
     group_by_desktop(members)
         .into_iter()
         .map(|(d, g)| (d, aggregate(&g)))
@@ -226,9 +227,9 @@ impl Aggregator {
     }
 
     /// 丢弃已没有任何成员的 desktop 的持有者/兜底缓存，避免长期运行时无限累积。
-    pub fn retain_desktops(&mut self, keep: &[String]) {
-        self.holders.retain(|d, _| keep.contains(d));
-        self.last_good.retain(|(d, _), _| keep.contains(d));
+    pub fn retain_desktops(&mut self, keep: &[&str]) {
+        self.holders.retain(|d, _| keep.contains(&d.as_str()));
+        self.last_good.retain(|(d, _), _| keep.contains(&d.as_str()));
     }
 }
 

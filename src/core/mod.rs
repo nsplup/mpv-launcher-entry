@@ -142,10 +142,10 @@ impl EmitGate {
 
     /// 上轮已上报、但本轮成员表里已经没有任何成员的 desktop。
     /// 这些 desktop 必须补发一次“隐藏进度”，否则 launcher 上的徽标会残留。
-    fn departed(&self, groups: &[(String, Vec<&Member>)]) -> Vec<String> {
+    fn departed(&self, groups: &[(&str, Vec<&Member>)]) -> Vec<String> {
         self.last_sent
             .keys()
-            .filter(|d| !groups.iter().any(|(g, _)| g == *d))
+            .filter(|d| !groups.iter().any(|(g, _)| *g == d.as_str()))
             .cloned()
             .collect()
     }
@@ -181,7 +181,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
     let mut me = Member {
         pid: std::process::id(),
         start_ms: now_ms(),
-        desktop: opts.desktop.clone(),
+        desktop: opts.desktop,
         state: PlayerState::default(),
         playing_since_ms: None,
         last_seen_ms: now_ms(),
@@ -271,7 +271,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                         let mut me2 = me.clone();
                         me2.state = state.clone();
                         me2.last_seen_ms = now_ms();
-                        let members = bootstrap_members(&registry, &me2);
+                        let members = bootstrap_members(&registry, me2);
                         let meta: HashMap<u32, (u64, String)> = members
                             .iter()
                             .map(|m| (m.pid, (m.start_ms, m.desktop.clone())))
@@ -288,7 +288,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                         };
                         // 已持有唯一 hub.sock → 强制接管租约（旧 leader 若还活着会在续租时退位）
                         claim_lease(&registry, &identity);
-                        ls.upsert_self(&me2);
+                        // bootstrap_members 已把 me2 放入成员表，无需再 upsert
                         if pending_intent {
                             ls.aggregator.on_intent(&me.desktop, me.pid);
                             pending_intent = false;
@@ -362,7 +362,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                                 };
                                 // 绑定成功即持有唯一 hub.sock → 强制接管租约
                                 claim_lease(&registry, &identity);
-                                ls.upsert_self(&me2);
+                                ls.upsert_self(me2);
                                 if pending_intent {
                                     ls.aggregator.on_intent(&me.desktop, me.pid);
                                     pending_intent = false;
@@ -418,7 +418,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     let mut me2 = me.clone();
                     me2.state = state.clone();
                     me2.last_seen_ms = now_ms();
-                    ls.upsert_self(&me2);
+                    ls.upsert_self(me2);
                 }
                 ls.accept();
                 let member_delta = ls.poll_conns();
@@ -430,7 +430,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
                     let mut me2 = me.clone();
                     me2.state = state.clone();
                     me2.last_seen_ms = now_ms();
-                    ls.upsert_self(&me2);
+                    ls.upsert_self(me2);
                     ls.broadcast(&Wire::Members { members: ls.members.clone() });
                     ls.last_beat = Instant::now();
                 }
@@ -452,12 +452,12 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
         if let Role::Leader(ls) = &mut role {
             let LeaderState { aggregator, members, .. } = ls;
             let groups = group_by_desktop(members.as_slice());
-            let desktops: Vec<String> = groups.iter().map(|(d, _)| d.clone()).collect();
+            let desktops: Vec<&str> = groups.iter().map(|(d, _)| *d).collect();
             aggregator.retain_desktops(&desktops);
             for (desktop, group) in &groups {
                 let u = aggregator.apply(desktop, group);
                 if emit_gate.propose(desktop, &u) {
-                    if notifier.emit(desktop, u.clone()) {
+                    if notifier.emit(desktop, &u) {
                         emit_gate.confirm(desktop, u.clone());
                         dlog(format!(
                             "emit {} progress={:.3} visible={} primary={}",
@@ -469,7 +469,7 @@ fn run_inner(rx: Receiver<PlayerEvent>, init: FfiInit) {
             // 某 desktop 的最后一个成员已退出：补发隐藏信号，清掉 launcher 上的残留进度
             for desktop in emit_gate.departed(&groups) {
                 let u = LauncherUpdate::hidden();
-                if emit_gate.propose(&desktop, &u) && notifier.emit(&desktop, u.clone()) {
+                if emit_gate.propose(&desktop, &u) && notifier.emit(&desktop, &u) {
                     emit_gate.confirm(&desktop, u);
                     dlog(format!("emit {} progress hidden (no members left)", desktop));
                 }
@@ -598,11 +598,12 @@ fn apply_event(
 // ---------------------------------------------------------------------------
 
 impl LeaderState {
-    fn upsert_self(&mut self, me: &Member) {
+    /// 用最新的本地状态覆盖/插入自身成员记录（按值接收，调用方不再需要 me）。
+    fn upsert_self(&mut self, me: Member) {
         if let Some(m) = self.members.iter_mut().find(|m| m.pid == me.pid) {
-            *m = me.clone();
+            *m = me;
         } else {
-            self.members.push(me.clone());
+            self.members.push(me);
         }
     }
 
@@ -768,16 +769,17 @@ impl LeaderState {
 }
 
 /// 新 leader 的初始成员表：本实例 + 未过期的禅让快照（若有）。
-fn bootstrap_members(registry: &Registry, me: &Member) -> Vec<Member> {
-    let mut members = vec![me.clone()];
-    if let Some(mut snapshot) = take_handoff(registry, HANDOFF_SNAPSHOT_MAX_AGE_MS) {
+fn bootstrap_members(registry: &Registry, me: Member) -> Vec<Member> {
+    let my_pid = me.pid;
+    let mut members = vec![me];
+    if let Some(snapshot) = take_handoff(registry, HANDOFF_SNAPSHOT_MAX_AGE_MS) {
         dlog(format!("adopting handoff snapshot with {} members", snapshot.len()));
-        for m in snapshot.iter_mut() {
-            if m.pid == me.pid {
+        for mut m in snapshot {
+            if m.pid == my_pid {
                 continue;
             }
             m.last_seen_ms = now_ms();
-            members.push(m.clone());
+            members.push(m);
         }
     }
     members
@@ -815,7 +817,7 @@ fn leave(
                     continue;
                 }
                 let u = LauncherUpdate::hidden();
-                if emit_gate.propose(&desktop, &u) && notifier.emit(&desktop, u.clone()) {
+                if emit_gate.propose(&desktop, &u) && notifier.emit(&desktop, &u) {
                     emit_gate.confirm(&desktop, u);
                     dlog(format!("emit {} progress hidden (leader leaving)", desktop));
                 }
@@ -1022,10 +1024,10 @@ mod tests {
         let mut g = EmitGate::new();
         let a = LauncherUpdate { progress: 0.5, progress_visible: true, has_playing: true, primary_pid: 1 };
         g.confirm("a", a);
-        let still: Vec<(String, Vec<&Member>)> = vec![("a".into(), vec![]), ("b".into(), vec![])];
+        let still: Vec<(&str, Vec<&Member>)> = vec![("a", vec![]), ("b", vec![])];
         assert!(g.departed(&still).is_empty(), "仍有成员的 desktop 不算退出");
 
-        let gone: Vec<(String, Vec<&Member>)> = vec![("b".into(), vec![])];
+        let gone: Vec<(&str, Vec<&Member>)> = vec![("b", vec![])];
         assert_eq!(g.departed(&gone), vec!["a".to_string()]);
 
         let h = LauncherUpdate::hidden();
